@@ -18,6 +18,8 @@ DisableProgramGroupPage=yes
 PrivilegesRequired=lowest
 OutputDir=..\dist-installer
 OutputBaseFilename=rad950-windows-x64-setup
+SetupIconFile=rad950.ico
+UninstallDisplayIcon={app}\rad950.exe
 Compression=lzma2
 SolidCompression=yes
 WizardStyle=modern
@@ -33,9 +35,9 @@ Name: "desktopicon"; Description: "Create a &desktop shortcut"; GroupDescription
 Source: "..\dist\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
 
 [Icons]
-Name: "{group}\RAD-950"; Filename: "{app}\rad950.exe"; WorkingDir: "{app}"
+Name: "{group}\RAD-950"; Filename: "{app}\rad950.exe"; WorkingDir: "{app}"; IconFilename: "{app}\rad950.exe"
 Name: "{group}\Uninstall RAD-950"; Filename: "{uninstallexe}"
-Name: "{autodesktop}\RAD-950"; Filename: "{app}\rad950.exe"; WorkingDir: "{app}"; Tasks: desktopicon
+Name: "{autodesktop}\RAD-950"; Filename: "{app}\rad950.exe"; WorkingDir: "{app}"; IconFilename: "{app}\rad950.exe"; Tasks: desktopicon
 
 [Run]
 Filename: "{app}\rad950.exe"; Description: "Launch RAD-950"; Flags: nowait postinstall skipifsilent

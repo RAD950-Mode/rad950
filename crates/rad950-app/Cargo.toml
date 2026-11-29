@@ -35,3 +35,6 @@ eframe = { version = "0.31", default-features = false, features = ["accesskit", 
 [target.'cfg(windows)'.dependencies]
 eframe = { version = "0.31", default-features = false, features = ["accesskit", "default_fonts", "wgpu"] }
 wgpu = { version = "24", default-features = false, features = ["dx12"] }
+
+[target.'cfg(windows)'.build-dependencies]
+winres = "0.1"

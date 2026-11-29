@@ -68,7 +68,7 @@ pub fn run_gui(
             .with_inner_size([1140.0, 820.0])
             .with_min_inner_size([860.0, 620.0])
             .with_icon(Arc::new(build_app_icon()))
-            .with_title("RAD950 — Weak-Signal 4-FSK Transceiver"),
+            .with_title(format!("RAD-950 v{} — Weak-Signal 4-FSK Transceiver", env!("CARGO_PKG_VERSION"))),
         #[cfg(windows)]
         wgpu_options,
         ..Default::default()
@@ -713,6 +713,12 @@ impl eframe::App for Rad950Gui {
                 // Row 1: Brand Logo, Station Identity, Band selector, Navigation Tabs, UTC Clock
                 ui.horizontal_wrapped(|ui| {
                     paint_brand_logo(ui);
+                    ui.label(
+                        egui::RichText::new(format!("v{}", env!("CARGO_PKG_VERSION")))
+                            .small()
+                            .monospace()
+                            .color(egui::Color32::from_gray(145)),
+                    );
                     ui.separator();
                     ui.label(
                         egui::RichText::new(format!("{} [{}]", st.engine.my_call_disp, st.engine.my_grid_str))
