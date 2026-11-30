@@ -545,7 +545,9 @@ impl Receiver {
     }
 
     #[inline(never)]
-    fn on_half_symbol(&mut self, sym: usize, phase: usize) {
+    /// Compute the 162-bin log-magnitude spectrum of the current 480-sample window in its own stack frame
+    /// so the 1 KiB FFT buffer is popped before `acquire_step`/`acquire_finish` run.
+    fn compute_cur_bins(&self, cur_bins: &mut [u8; N_BINS]) {
         let mut z = [0i16; FFT_N];
         let mut idx = self.pcm_pos as usize;
         for (n, &w) in HANN_480.iter().enumerate() {
@@ -555,13 +557,18 @@ impl Receiver {
         }
         let shift = cfft(&mut z, FFT_M);
 
-        let mut cur_bins = [0u8; N_BINS];
         let mut out_i = 0usize;
         real_power(&z, FFT_M, FIRST_BIN, 1, N_BINS, |_, pwr| {
             let lp = (log2_q8(pwr.max(1)) + ((2 * shift as i32 - 13) << 8)) >> 5;
             cur_bins[out_i] = lp.clamp(0, 255) as u8;
             out_i += 1;
         });
+    }
+
+    #[inline(never)]
+    fn on_half_symbol(&mut self, sym: usize, phase: usize) {
+        let mut cur_bins = [0u8; N_BINS];
+        self.compute_cur_bins(&mut cur_bins);
 
         // Emit a 24-bin (`586..2,344 Hz`) packed 4-bit waterfall column every 5 half-symbols (`200 ms`).
         if (sym * 2 + phase).is_multiple_of(5) {
@@ -745,7 +752,7 @@ impl Receiver {
         h
     }
 
-    /// Score one `(s, phase)` pair against all `q0 in 0..n_q` using one 324 B row at a time (~1.5 ms on 120 MHz M4).
+    /// Score one `(s, phase)` pair against all `q0 in 0..n_q` in 60-bin tiles (240 B accumulators on stack).
     #[inline(never)]
     fn acquire_step(&mut self, s: usize, phase: usize) {
         let max_q0 = ((N_BINS - 2) * 2).saturating_sub(self.tone_q_off[3] as usize) as u16;
@@ -754,43 +761,52 @@ impl Receiver {
         let o1 = self.tone_q_off[1] as usize;
         let o2 = self.tone_q_off[2] as usize;
         let o3 = self.tone_q_off[3] as usize;
-        let mut contrast = [0i16; 300];
-        let mut raw_sum = [0u16; 300];
-        for (k, &w) in S0.iter().enumerate() {
-            let b0 = self.read_ring_bins((s + k) % RING_SYMS, phase);
-            let row = Self::expand_half_bins(&b0);
-            for q0 in 0..n_q {
-                let e0 = row[q0 + o0] as i32;
-                let e1 = row[q0 + o1] as i32;
-                let e2 = row[q0 + o2] as i32;
-                let e3 = row[q0 + o3] as i32;
-                let arr = [e0, e1, e2, e3];
-                let want = arr[(w as usize) & 3];
-                contrast[q0] += (4 * want - (e0 + e1 + e2 + e3)).clamp(-48, 48) as i16;
-                raw_sum[q0] += want as u16;
-            }
-        }
-        for (k, &w) in S1.iter().enumerate() {
-            let b1 = self.read_ring_bins((s + 18 + k) % RING_SYMS, phase);
-            let row = Self::expand_half_bins(&b1);
-            for q0 in 0..n_q {
-                let e0 = row[q0 + o0] as i32;
-                let e1 = row[q0 + o1] as i32;
-                let e2 = row[q0 + o2] as i32;
-                let e3 = row[q0 + o3] as i32;
-                let arr = [e0, e1, e2, e3];
-                let want = arr[(w as usize) & 3];
-                contrast[q0] += (4 * want - (e0 + e1 + e2 + e3)).clamp(-48, 48) as i16;
-                raw_sum[q0] += want as u16;
-            }
-        }
         let sp = ((s as u8) << 1) | (phase as u8);
-        for q0 in 0..n_q {
-            let score = (contrast[q0] as i32) * 8 + ((raw_sum[q0] as i32) >> 4);
-            let sc = score.clamp(i16::MIN as i32 + 1, i16::MAX as i32) as i16;
-            if sc > self.acq_get_score(q0) {
-                self.acq_set(q0, sc, sp);
+        const TILE: usize = 60;
+        let mut q_base = 0usize;
+        while q_base < n_q {
+            let len = (n_q - q_base).min(TILE);
+            let mut contrast = [0i16; TILE];
+            let mut raw_sum = [0u16; TILE];
+            for (k, &w) in S0.iter().enumerate() {
+                let b0 = self.read_ring_bins((s + k) % RING_SYMS, phase);
+                let row = Self::expand_half_bins(&b0);
+                for i in 0..len {
+                    let q0 = q_base + i;
+                    let e0 = row[q0 + o0] as i32;
+                    let e1 = row[q0 + o1] as i32;
+                    let e2 = row[q0 + o2] as i32;
+                    let e3 = row[q0 + o3] as i32;
+                    let arr = [e0, e1, e2, e3];
+                    let want = arr[(w as usize) & 3];
+                    contrast[i] += (4 * want - (e0 + e1 + e2 + e3)).clamp(-48, 48) as i16;
+                    raw_sum[i] += want as u16;
+                }
             }
+            for (k, &w) in S1.iter().enumerate() {
+                let b1 = self.read_ring_bins((s + 18 + k) % RING_SYMS, phase);
+                let row = Self::expand_half_bins(&b1);
+                for i in 0..len {
+                    let q0 = q_base + i;
+                    let e0 = row[q0 + o0] as i32;
+                    let e1 = row[q0 + o1] as i32;
+                    let e2 = row[q0 + o2] as i32;
+                    let e3 = row[q0 + o3] as i32;
+                    let arr = [e0, e1, e2, e3];
+                    let want = arr[(w as usize) & 3];
+                    contrast[i] += (4 * want - (e0 + e1 + e2 + e3)).clamp(-48, 48) as i16;
+                    raw_sum[i] += want as u16;
+                }
+            }
+            for i in 0..len {
+                let q0 = q_base + i;
+                let score = (contrast[i] as i32) * 8 + ((raw_sum[i] as i32) >> 4);
+                let sc = score.clamp(i16::MIN as i32 + 1, i16::MAX as i32) as i16;
+                if sc > self.acq_get_score(q0) {
+                    self.acq_set(q0, sc, sp);
+                }
+            }
+            q_base += len;
         }
     }
 
