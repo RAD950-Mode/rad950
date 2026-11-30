@@ -1,7 +1,7 @@
 //! Serial-connected Radtel RT-950 Pro (Ferrite Link v1) backend for `rad950-node`.
 //!
 //! Speaks Ferrite's COBS + CRC-16/CCITT-FALSE link protocol over the CH340 USB programming cable:
-//! - Automatically enters `RAD950` mode on the radio (`MENU 0 3 7`) if not already open.
+//! - Automatically enters `RAD950` mode on the radio (`MENU 0 3 8`) if not already open.
 //! - Upgrades to `230,400` baud and streams live `12,000 Hz` G.711 µ-law RX audio (`AUDIO` / `AUDIO_DATA`)
 //!   into `rad950-node`'s `urad950` decoder and `386`-byte desktop/web panafall streamer.
 //! - Switches HF bands (`17m / 15m / 12m / 10m`) via remote `KNOB` steps on `rad950.operate`.
@@ -22,7 +22,8 @@ const FRAME_UI: u8 = 0x33;
 const FRAME_AUDIO: u8 = 0x56;
 const FRAME_AUDIO_DATA: u8 = 0x57;
 const FRAME_CLOCK: u8 = 0x63;
-const FRAME_RAD950_TX: u8 = 0x65;
+const FRAME_RAD950_TX: u8 = 0x66; // Ferrite 0.9.8+ (0x64 = SSB_WRITE, 0x65 = COOP_RX)
+const FRAME_RAD950_TX_LEGACY: u8 = 0x65; // Ferrite 0.9.3 legacy fallback
 
 /// Link v1 HELLO payload: protocol=1, lz=0 (uncompressed), 7 reserved bytes, client name.
 const HELLO_PAYLOAD: &[u8] = &[1, 0, 0, 0, 0, 0, 0, 0, 0, b'r', b'a', b'd', b'9', b'5', b'0'];
@@ -31,7 +32,7 @@ const KEY_MENU: u8 = 6;
 const KEY_BACK: u8 = 9;
 const KEY_0: u8 = 17;
 const KEY_3: u8 = 12;
-const KEY_7: u8 = 18;
+const KEY_8: u8 = 19;
 const KEY_SHORT: u8 = 2;
 const KEY_KNOB: u8 = 0x81;
 
@@ -134,11 +135,11 @@ impl Rt950Backend {
             let _ = self.rpc(FRAME_CLOCK, &utc_sec.to_le_bytes());
         }
 
-        // Check compact status (`UI what=2`): if not already in `mode=rad950`, navigate `MENU 0 3 7`
+        // Check compact status (`UI what=2`): if not already in `mode=rad950`, navigate `MENU 0 3 8`
         if let Ok(st_bytes) = self.rpc(FRAME_UI, &[2]) {
             let st = String::from_utf8_lossy(&st_bytes);
             if !st.contains("mode=rad950") {
-                // Return to Home safely, then open Tools -> RAD950 (`MENU 0`, `3`, `7`)
+                // Return to Home safely, then open Tools -> RAD950 (`MENU 0`, `3`, `8`)
                 for _ in 0..4 {
                     let _ = self.send_key(KEY_BACK);
                     thread::sleep(Duration::from_millis(120));
@@ -149,7 +150,7 @@ impl Rt950Backend {
                 thread::sleep(Duration::from_millis(250));
                 let _ = self.send_key(KEY_3);
                 thread::sleep(Duration::from_millis(250));
-                let _ = self.send_key(KEY_7);
+                let _ = self.send_key(KEY_8);
                 thread::sleep(Duration::from_millis(1200));
             }
         }
@@ -314,7 +315,7 @@ impl Rt950Backend {
                 self.dial_hz as f64 / 1e6
             ));
         }
-        // Trigger an immediate 110-symbol BK4829 4-FSK burst on the RT-950 Pro via Link `RAD950_TX` (`0x65`).
+        // Trigger an immediate 110-symbol BK4829 4-FSK burst on the RT-950 Pro via Link `RAD950_TX` (`0x66`, with `0x65` fallback for 0.9.3).
         if self.port.is_some() {
             let was_audio = self.audio_on;
             if was_audio {
@@ -329,8 +330,14 @@ impl Rt950Backend {
             for (i, &t) in tones.iter().enumerate() {
                 payload[5 + (i >> 2)] |= (t & 0x03) << ((i & 3) * 2);
             }
-            self.rpc(FRAME_RAD950_TX, &payload)
-                .map_err(|e| format!("RT-950 RAD950_TX failed: {e}"))?;
+            if let Err(e) = self.rpc(FRAME_RAD950_TX, &payload) {
+                if e.contains("status 2") || e.contains("unknown") {
+                    self.rpc(FRAME_RAD950_TX_LEGACY, &payload)
+                        .map_err(|e2| format!("RT-950 RAD950_TX failed: {e2}"))?;
+                } else {
+                    return Err(format!("RT-950 RAD950_TX failed: {e}"));
+                }
+            }
             // Wait for the 8.80 s burst + unkey + SI4732 RX restore to finish (UART TX pauses while keyed)
             let end = Instant::now() + Duration::from_millis(9_050);
             while running.load(Ordering::Relaxed) && Instant::now() < end {
