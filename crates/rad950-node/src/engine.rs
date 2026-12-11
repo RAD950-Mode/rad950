@@ -74,6 +74,77 @@ impl AutoAnswer {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum DigitalMode {
+    Rad950,
+    Rad950_60,
+    Ft8,
+    Wspr,
+}
+
+impl DigitalMode {
+    pub const ALL: [Self; 4] = [Self::Rad950, Self::Rad950_60, Self::Ft8, Self::Wspr];
+
+    pub fn id(self) -> &'static str {
+        match self {
+            Self::Rad950 => "rad950",
+            Self::Rad950_60 => "rad950_60",
+            Self::Ft8 => "ft8",
+            Self::Wspr => "wspr",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Rad950 => "RAD950",
+            Self::Rad950_60 => "RAD950-60",
+            Self::Ft8 => "FT8",
+            Self::Wspr => "WSPR",
+        }
+    }
+
+    pub fn adif_mode(self) -> &'static str {
+        match self {
+            Self::Rad950 => "RAD950",
+            Self::Rad950_60 => "RAD950-60",
+            Self::Ft8 => "FT8",
+            Self::Wspr => "WSPR",
+        }
+    }
+
+    pub fn slot_ms(self) -> u64 {
+        match self {
+            Self::Rad950 => 10_000,
+            Self::Rad950_60 => 60_000,
+            Self::Ft8 => 15_000,
+            Self::Wspr => 120_000,
+        }
+    }
+
+    pub fn is_rad950(self) -> bool {
+        matches!(self, Self::Rad950 | Self::Rad950_60)
+    }
+
+    pub fn next(self) -> Self {
+        match self {
+            Self::Rad950 => Self::Rad950_60,
+            Self::Rad950_60 => Self::Ft8,
+            Self::Ft8 => Self::Wspr,
+            Self::Wspr => Self::Rad950,
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "rad950" | "rad950-10" | "10s" | "normal" => Some(Self::Rad950),
+            "rad950_60" | "rad950-60" | "mode60" | "60s" => Some(Self::Rad950_60),
+            "ft8" => Some(Self::Ft8),
+            "wspr" | "wspr2" | "wspr-2" => Some(Self::Wspr),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum Band {
     B10m,
@@ -81,7 +152,9 @@ pub enum Band {
     B15m,
     B17m,
     B20m,
+    B30m,
     B40m,
+    B80m,
     Other,
 }
 
@@ -93,37 +166,95 @@ impl Band {
             21_000_000..=21_450_000 => Self::B15m,
             18_068_000..=18_168_000 => Self::B17m,
             14_000_000..=14_350_000 => Self::B20m,
+            10_100_000..=10_150_000 => Self::B30m,
             7_000_000..=7_300_000 => Self::B40m,
+            3_500_000..=4_000_000 => Self::B80m,
             _ => Self::Other,
         }
     }
 
     pub fn parse(s: &str) -> Option<(Self, u64)> {
-        match s.trim().to_ascii_lowercase().as_str() {
-            "10m" => Some((Self::B10m, 28_078_000)),
-            "12m" => Some((Self::B12m, 24_919_000)),
-            "15m" => Some((Self::B15m, 21_078_000)),
-            "17m" => Some((Self::B17m, 18_104_000)),
-            "20m" => Some((Self::B20m, 14_084_000)),
-            "40m" => Some((Self::B40m, 7_084_000)),
-            _ => None,
-        }
+        let band = match s.trim().to_ascii_lowercase().as_str() {
+            "10m" => Self::B10m,
+            "12m" => Self::B12m,
+            "15m" => Self::B15m,
+            "17m" => Self::B17m,
+            "20m" => Self::B20m,
+            "30m" => Self::B30m,
+            "40m" => Self::B40m,
+            "80m" => Self::B80m,
+            _ => return None,
+        };
+        Some((band, band.dial_hz()))
     }
 
     pub fn dial_hz(self) -> u64 {
-        match self {
-            Self::B10m => 28_078_000,
-            Self::B12m => 24_919_000,
-            Self::B15m => 21_078_000,
-            Self::B17m => 18_104_000,
-            Self::B20m => 14_084_000,
-            Self::B40m => 7_084_000,
-            Self::Other => 18_104_000,
+        self.dial_hz_for_mode(DigitalMode::Rad950)
+    }
+
+    pub fn dial_hz_for_mode(self, mode: DigitalMode) -> u64 {
+        match mode {
+            DigitalMode::Rad950 | DigitalMode::Rad950_60 => match self {
+                Self::B10m => 28_078_000,
+                Self::B12m => 24_919_000,
+                Self::B15m => 21_078_000,
+                Self::B17m => 18_104_000,
+                Self::B20m => 14_084_000,
+                Self::B30m => 10_140_000,
+                Self::B40m => 7_084_000,
+                Self::B80m => 3_578_000,
+                Self::Other => 18_104_000,
+            },
+            DigitalMode::Ft8 => match self {
+                Self::B10m => 28_074_000,
+                Self::B12m => 24_915_000,
+                Self::B15m => 21_074_000,
+                Self::B17m => 18_100_000,
+                Self::B20m => 14_074_000,
+                Self::B30m => 10_136_000,
+                Self::B40m => 7_074_000,
+                Self::B80m => 3_573_000,
+                Self::Other => 14_074_000,
+            },
+            DigitalMode::Wspr => match self {
+                Self::B10m => 28_124_600,
+                Self::B12m => 24_924_600,
+                Self::B15m => 21_094_600,
+                Self::B17m => 18_104_600,
+                Self::B20m => 14_095_600,
+                Self::B30m => 10_138_700,
+                Self::B40m => 7_038_600,
+                Self::B80m => 3_568_600,
+                Self::Other => 14_095_600,
+            },
+        }
+    }
+
+    pub fn bands_for_mode(mode: DigitalMode) -> &'static [Self] {
+        match mode {
+            DigitalMode::Rad950 | DigitalMode::Rad950_60 => &[
+                Self::B10m,
+                Self::B12m,
+                Self::B15m,
+                Self::B17m,
+                Self::B20m,
+                Self::B40m,
+            ],
+            DigitalMode::Ft8 | DigitalMode::Wspr => &[
+                Self::B10m,
+                Self::B12m,
+                Self::B15m,
+                Self::B17m,
+                Self::B20m,
+                Self::B30m,
+                Self::B40m,
+                Self::B80m,
+            ],
         }
     }
 
     /// True for the 4 HF bands where the Radtel RT-950 Pro handheld can transmit (`10m..17m`).
-    /// `20m` and `40m` are RX-only on the RT-950 Pro and full TX/RX on desktop HF transceivers.
+    /// `20m`..`80m` are RX-only on the RT-950 Pro and full TX/RX on desktop HF transceivers.
     pub fn is_rt950_tx(self) -> bool {
         matches!(self, Self::B10m | Self::B12m | Self::B15m | Self::B17m)
     }
@@ -135,7 +266,9 @@ impl Band {
             Self::B15m => "15m",
             Self::B17m => "17m",
             Self::B20m => "20m",
+            Self::B30m => "30m",
             Self::B40m => "40m",
+            Self::B80m => "80m",
             Self::Other => "OOB",
         }
     }
@@ -177,6 +310,7 @@ pub struct CompletedQso {
     pub rx_snr: i8,
     pub tx_snr: i8,
     pub mode60: bool,
+    pub digital_mode: DigitalMode,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -640,6 +774,7 @@ impl NodeEngine {
                         rx_snr: ev.rx_snr_db.clamp(-24, 7),
                         tx_snr: snr_db.clamp(-24, 7),
                         mode60: self.mode60,
+                        digital_mode: if self.mode60 { DigitalMode::Rad950_60 } else { DigitalMode::Rad950 },
                     };
                     self.record_worked(&peer_str, &grid, self.band);
                     self.sessions.remove(&sender);
@@ -944,6 +1079,7 @@ impl NodeEngine {
                 rx_snr: sess.last_rx_snr,
                 tx_snr: sess.peer_rcvd_snr,
                 mode60: self.mode60,
+                digital_mode: if self.mode60 { DigitalMode::Rad950_60 } else { DigitalMode::Rad950 },
             };
             self.record_worked(&peer_str, &grid, self.band);
             self.cooldowns.insert(

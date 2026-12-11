@@ -268,6 +268,37 @@ impl AudioBackend {
         let gain = self.cfg.tx_gain.clamp(0.05, 0.95);
         self.transmit_wave(
             |host_rate| synth_4fsk_f32(tones, audio_hz as f64, host_rate, gain),
+            8_800,
+            running,
+        )
+    }
+
+    /// Transmit one FT8 12.64 s 8-GFSK burst (with Hamlib PTT if not `dry_tx`).
+    pub fn transmit_ft8(
+        &mut self,
+        tones: &[u8; crate::ft8::N_SYMBOLS],
+        audio_hz: u16,
+        running: &AtomicBool,
+    ) -> Result<(), String> {
+        let gain = self.cfg.tx_gain.clamp(0.05, 0.95);
+        self.transmit_wave(
+            |host_rate| crate::ft8::synth_ft8_f32(tones, audio_hz as f64, host_rate, gain),
+            12_640,
+            running,
+        )
+    }
+
+    /// Transmit one WSPR-2 110.592 s 4-FSK burst (with Hamlib PTT if not `dry_tx`).
+    pub fn transmit_wspr(
+        &mut self,
+        tones: &[u8; crate::wspr::N_SYMBOLS],
+        audio_hz: u16,
+        running: &AtomicBool,
+    ) -> Result<(), String> {
+        let gain = self.cfg.tx_gain.clamp(0.05, 0.95);
+        self.transmit_wave(
+            |host_rate| crate::wspr::synth_wspr_f32(tones, audio_hz as f64, host_rate, gain),
+            110_600,
             running,
         )
     }
@@ -281,6 +312,7 @@ impl AudioBackend {
         let gain = self.cfg.tx_gain.clamp(0.05, 0.95);
         self.transmit_wave(
             |host_rate| crate::cwid::synth_cw_f32(text, audio_hz as f64, host_rate, 22.0, gain),
+            4_000,
             running,
         )
     }
@@ -288,10 +320,11 @@ impl AudioBackend {
     fn transmit_wave(
         &mut self,
         synth: impl FnOnce(u32) -> Vec<f32>,
+        dry_ms: u64,
         running: &AtomicBool,
     ) -> Result<(), String> {
         if self.cfg.dry_tx {
-            let deadline = Instant::now() + Duration::from_millis(8800);
+            let deadline = Instant::now() + Duration::from_millis(dry_ms);
             while running.load(Ordering::Relaxed) && Instant::now() < deadline {
                 std::thread::sleep(Duration::from_millis(50));
             }
@@ -306,6 +339,7 @@ impl AudioBackend {
         let channels = def_cfg.channels() as usize;
 
         let wave = synth(host_rate);
+        let wave_secs = (wave.len() as f64 / host_rate.max(1) as f64).max(1.0);
         let queue = Arc::new(Mutex::new(VecDeque::from(wave)));
         let q_cb = Arc::clone(&queue);
         let done = Arc::new(AtomicBool::new(false));
@@ -353,7 +387,7 @@ impl AudioBackend {
         let _ = self.hamlib.set_ptt(true);
         let play_res = stream.play().map_err(|e| format!("audio output play failed: {e}"));
         if play_res.is_ok() {
-            let deadline = Instant::now() + Duration::from_secs(10);
+            let deadline = Instant::now() + Duration::from_secs_f64(wave_secs + 3.0);
             while running.load(Ordering::Relaxed)
                 && !done.load(Ordering::Relaxed)
                 && Instant::now() < deadline

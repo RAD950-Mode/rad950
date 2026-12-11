@@ -4,7 +4,7 @@ use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::Path;
 
-use crate::engine::{Band, CompletedQso, NodeEngine};
+use crate::engine::{Band, CompletedQso, DigitalMode, NodeEngine};
 
 /// Format a single `CompletedQso` as a complete standalone ADIF 3.1.4 document
 /// (used for live single-QSO upload to `rad950.org/api/upload`).
@@ -19,7 +19,7 @@ fn format_adif_record(qso: &CompletedQso, my_call: &str, my_grid: &str) -> Strin
     let (date, time) = format_adif_utc(qso.utc_sec);
     let freq_mhz = format!("{:.6}", qso.dial_hz as f64 / 1_000_000.0);
     let band = qso.band.label();
-    let mode = if qso.mode60 { "RAD950-60" } else { "RAD950" };
+    let mode = qso.digital_mode.adif_mode();
     let rst_sent = format!("{:+03}", qso.rx_snr);
     let rst_rcvd = format!("{:+03}", qso.tx_snr);
 
@@ -141,6 +141,15 @@ pub fn parse_adif_records(adif: &str, engine: &mut NodeEngine) -> Vec<CompletedQ
                         rx_snr: rst_sent_s.trim().parse::<i8>().unwrap_or(0),
                         tx_snr: rst_rcvd_s.trim().parse::<i8>().unwrap_or(0),
                         mode60: m == "RAD950-60",
+                        digital_mode: if m == "RAD950-60" {
+                            DigitalMode::Rad950_60
+                        } else if m == "FT8" {
+                            DigitalMode::Ft8
+                        } else if m == "WSPR" {
+                            DigitalMode::Wspr
+                        } else {
+                            DigitalMode::Rad950
+                        },
                     });
                 }
             }

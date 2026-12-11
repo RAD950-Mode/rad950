@@ -18,8 +18,10 @@ use crate::alert::{play_alert_tone, AlertTone};
 use crate::audio::{synth_4fsk_f32, AudioBackend, AudioConfig};
 use crate::engine::{
     format_call, format_grid, parse_call_and_suffix, parse_grid, AutoAnswer, Band, CompletedQso,
-    NodeEngine, RxFrameEvent,
+    DigitalMode, NodeEngine, RxFrameEvent,
 };
+use crate::ft8::{Ft8Msg, Ft8Receiver, Ft8Sequencer, Ft8Stage};
+use crate::wspr::{WsprDuty, WsprReceiver, WsprSequencer};
 use crate::hackrf::{HackrfBackend, HackrfConfig};
 use crate::rt950::{Rt950Backend, Rt950Config};
 use crate::spectrum::{SpectrumAnalyzer, WaterfallRow, WF_BINS, WF_HOP, WF_ROWS};
@@ -47,6 +49,11 @@ pub struct NodeConfig {
     pub dial_hz: u64,
     pub subch: usize,
     pub mode60: bool,
+    pub digital_mode: DigitalMode,
+    pub ft8_tx_hz: u16,
+    pub wspr_duty: WsprDuty,
+    pub wspr_dbm: u8,
+    pub wspr_tx_hz: u16,
     pub auto_answer: AutoAnswer,
     pub rdv_follow: bool,
     pub rdv_call_listen: bool,
@@ -120,6 +127,10 @@ pub struct HeardRow {
 
 pub struct SharedNodeState {
     pub engine: NodeEngine,
+    pub digital_mode: DigitalMode,
+    pub ft8: Ft8Sequencer,
+    pub wspr: WsprSequencer,
+    pub pending_mode_switch: bool,
     pub phase: SlotPhase,
     pub phase_note: String,
     pub peak_pct: f32,
@@ -164,6 +175,29 @@ pub struct SharedNodeState {
 }
 
 impl SharedNodeState {
+    pub fn set_digital_mode(&mut self, mode: DigitalMode) {
+        if self.digital_mode == mode {
+            return;
+        }
+        self.digital_mode = mode;
+        self.engine.set_mode60(mode == DigitalMode::Rad950_60);
+        self.ft8.stop();
+        self.wspr.beacon_on = false;
+        self.pending_mode_switch = true;
+        let target_hz = self.engine.band.dial_hz_for_mode(mode);
+        if target_hz != self.engine.dial_hz {
+            self.pending_dial_qsy = Some(target_hz);
+        }
+        self.push_event(format!("Mode -> {}", mode.label()));
+    }
+
+    pub fn halt_all_tx(&mut self) {
+        self.tx_enabled = false;
+        self.engine.set_mode(crate::engine::OpMode::Monitor);
+        self.ft8.stop();
+        self.wspr.beacon_on = false;
+    }
+
     pub fn reset_watchdog(&mut self) {
         self.tx_watchdog_reset_at = std::time::Instant::now();
     }
@@ -245,15 +279,26 @@ impl NodeRunner {
         engine.rdv_follow = cfg.rdv_follow;
         engine.rdv_call_listen = cfg.rdv_call_listen;
         engine.rdv_band_mask = cfg.rdv_band_mask;
-        engine.set_mode60(cfg.mode60);
+        engine.set_mode60(cfg.digital_mode == DigitalMode::Rad950_60 || cfg.mode60);
 
         let loaded_qsos = load_adif_records(&cfg.log_path, &mut engine);
         let loaded = loaded_qsos.len();
 
         let (dry_tx, backend_label) = backend_summary(&cfg.backend);
 
+        let mut ft8 = Ft8Sequencer::default();
+        ft8.tx_audio_hz = cfg.ft8_tx_hz.clamp(350, 1850);
+        let mut wspr = WsprSequencer::default();
+        wspr.duty = cfg.wspr_duty;
+        wspr.tx_dbm = cfg.wspr_dbm.min(60);
+        wspr.tx_audio_hz = cfg.wspr_tx_hz.clamp(1400, 1600);
+
         let mut st = SharedNodeState {
             engine,
+            digital_mode: cfg.digital_mode,
+            ft8,
+            wspr,
+            pending_mode_switch: false,
             phase: SlotPhase::Waiting,
             phase_note: "Syncing to UTC slot...".to_string(),
             peak_pct: 0.0,
@@ -516,6 +561,36 @@ impl ActiveBackend {
             }
         }
     }
+
+    fn transmit_ft8(
+        &mut self,
+        tones: &[u8; crate::ft8::N_SYMBOLS],
+        audio_hz: u16,
+        running: &AtomicBool,
+    ) -> Result<(), String> {
+        match self {
+            Self::Audio(a) => a.transmit_ft8(tones, audio_hz, running),
+            Self::Tci(t) => t.transmit_ft8(tones, audio_hz, running),
+            Self::Hackrf(_) | Self::Rt950(_) => {
+                Err("FT8 TX is currently supported on Audio and TCI backends".to_string())
+            }
+        }
+    }
+
+    fn transmit_wspr(
+        &mut self,
+        tones: &[u8; crate::wspr::N_SYMBOLS],
+        audio_hz: u16,
+        running: &AtomicBool,
+    ) -> Result<(), String> {
+        match self {
+            Self::Audio(a) => a.transmit_wspr(tones, audio_hz, running),
+            Self::Tci(t) => t.transmit_wspr(tones, audio_hz, running),
+            Self::Hackrf(_) | Self::Rt950(_) => {
+                Err("WSPR TX is currently supported on Audio and TCI backends".to_string())
+            }
+        }
+    }
 }
 
 fn utc_now_ms() -> u64 {
@@ -538,6 +613,8 @@ fn worker_loop(
     let mut rx10 = Box::new(Receiver::new());
     let mut rx60 = Box::new(Receiver60::new());
     let mut rx60_percentile = Box::new(Receiver60::with_percentile_span());
+    let mut rx_ft8 = Box::new(Ft8Receiver::new());
+    let mut rx_wspr = Box::new(WsprReceiver::new());
     let mut spec = SpectrumAnalyzer::new();
 
     while running.load(Ordering::Relaxed) {
@@ -569,8 +646,12 @@ fn worker_loop(
             }
         }
 
-        let mode60 = state.lock().unwrap().engine.mode60;
-        let slot_ms_len = if mode60 { 60_000u64 } else { 10_000u64 };
+        let (digital_mode, mode60) = {
+            let mut st = state.lock().unwrap();
+            st.pending_mode_switch = false;
+            (st.digital_mode, st.digital_mode == DigitalMode::Rad950_60)
+        };
+        let slot_ms_len = digital_mode.slot_ms();
 
         // Wait until start of next UTC slot while continuously draining TCI audio
         // so the waterfall scrolls without pausing and no stale TCP backlog accumulates.
@@ -600,7 +681,9 @@ fn worker_loop(
                 backend.drain_idle(Duration::from_millis(step), &running, &mut on_wait_chunk);
                 let interrupt = {
                     let st = state.lock().unwrap();
-                    st.pending_dial_qsy.is_some() || st.pending_backend_reload.is_some()
+                    st.pending_dial_qsy.is_some()
+                        || st.pending_backend_reload.is_some()
+                        || st.pending_mode_switch
                 };
                 if interrupt {
                     break;
@@ -611,7 +694,9 @@ fn worker_loop(
             }
             let interrupt = {
                 let st = state.lock().unwrap();
-                st.pending_dial_qsy.is_some() || st.pending_backend_reload.is_some()
+                st.pending_dial_qsy.is_some()
+                    || st.pending_backend_reload.is_some()
+                    || st.pending_mode_switch
             };
             if interrupt {
                 continue;
@@ -621,6 +706,15 @@ fn worker_loop(
         let slot_start_ms = utc_now_ms() + 250;
         let slot = slot_start_ms / slot_ms_len;
         let utc_sec = slot * (slot_ms_len / 1000);
+
+        if digital_mode == DigitalMode::Ft8 {
+            run_ft8_slot(&mut backend, &mut rx_ft8, &mut spec, &state, &running, slot, utc_sec);
+            continue;
+        }
+        if digital_mode == DigitalMode::Wspr {
+            run_wspr_slot(&mut backend, &mut rx_wspr, &mut spec, &state, &running, slot, utc_sec);
+            continue;
+        }
 
         // Evaluate Rendezvous QSY + TX Watchdog + TX plan
         let (tx_plan, rdv_qsy, dry_tx) = {
@@ -878,6 +972,7 @@ fn worker_loop(
                     if !run_cb.load(Ordering::Relaxed)
                         || st.pending_dial_qsy.is_some()
                         || st.pending_backend_reload.is_some()
+                        || st.pending_mode_switch
                     {
                         slot_run_cb.store(false, Ordering::Relaxed);
                     }
@@ -890,7 +985,9 @@ fn worker_loop(
                     }
                     let interrupted = {
                         let st = state.lock().unwrap();
-                        st.pending_dial_qsy.is_some() || st.pending_backend_reload.is_some()
+                        st.pending_dial_qsy.is_some()
+                            || st.pending_backend_reload.is_some()
+                            || st.pending_mode_switch
                     };
                     if interrupted {
                         continue;
@@ -1140,6 +1237,475 @@ fn worker_loop(
                     thread::sleep(Duration::from_millis(500));
                 }
             }
+        }
+    }
+}
+
+fn run_ft8_slot(
+    backend: &mut ActiveBackend,
+    rx_ft8: &mut Ft8Receiver,
+    spec: &mut SpectrumAnalyzer,
+    state: &Arc<Mutex<SharedNodeState>>,
+    running: &Arc<AtomicBool>,
+    slot: u64,
+    utc_sec: u64,
+) {
+    let slot_parity = (slot & 1) as u8;
+    let (tx_plan, tx_hz, dry_tx) = {
+        let mut st = state.lock().unwrap();
+        if st.tx_enabled
+            && st.tx_watchdog_secs > 0
+            && st.tx_watchdog_reset_at.elapsed().as_secs() >= st.tx_watchdog_secs
+        {
+            st.tx_enabled = false;
+            st.ft8.stop();
+            let mins = st.tx_watchdog_secs / 60;
+            st.push_event(format!(
+                "[{}] TX Watchdog expired ({}m) — TX disabled",
+                format_utc_hms(utc_sec),
+                mins
+            ));
+        }
+        let my_call = st.engine.my_call_disp.clone();
+        let my_grid = st.engine.my_grid_str.clone();
+        let plan = if st.tx_enabled {
+            st.ft8.plan_tx(slot_parity, &my_call, &my_grid)
+        } else {
+            None
+        };
+        (plan, st.ft8.tx_audio_hz, st.dry_tx)
+    };
+
+    if let Some((tones, summary)) = tx_plan {
+        {
+            let mut st = state.lock().unwrap();
+            st.phase = if dry_tx { SlotPhase::DryTx } else { SlotPhase::Tx };
+            st.phase_note = format!("FT8 {summary} ({tx_hz} Hz)");
+            st.last_tx_summary = summary.clone();
+            st.push_event(format!(
+                "[{}] {} FT8 {}Hz  {}",
+                format_utc_hms(utc_sec),
+                if dry_tx { "DRY-TX" } else { "TX    " },
+                tx_hz,
+                summary
+            ));
+            let dir = if dry_tx { "DRY-TX" } else { "TX" };
+            let _ = append_all_txt(
+                &st.all_txt_path,
+                utc_sec,
+                st.engine.dial_hz,
+                "FT8",
+                dir,
+                None,
+                tx_hz,
+                &summary,
+            );
+        }
+        let into = utc_now_ms() % 15_000;
+        let mut tx_ok = true;
+        if into < 400 && !sleep_while_tx_allowed(400 - into, running, state) {
+            tx_ok = false;
+        }
+        if tx_ok {
+            if let Err(e) = backend.transmit_ft8(&tones, tx_hz, running) {
+                state.lock().unwrap().push_event(format!("FT8 TX err: {e}"));
+                tx_ok = false;
+            }
+        }
+        spec.blank_next_rx_rows(5);
+        if tx_ok {
+            state.lock().unwrap().slots_tx += 1;
+        }
+        return;
+    }
+
+    // FT8 RX slot (14.15 s capture -> 24 kHz -> Ft8Receiver)
+    {
+        let mut st = state.lock().unwrap();
+        st.phase = SlotPhase::Rx;
+        st.phase_note = format!(
+            "FT8 Listening {:.3} MHz ({})",
+            st.engine.dial_hz as f64 / 1e6,
+            st.engine.band.label()
+        );
+    }
+    spec.mark_slot_boundary();
+    let slot_run = Arc::new(AtomicBool::new(true));
+    let slot_run_cb = Arc::clone(&slot_run);
+    let run_cb = Arc::clone(running);
+    let st_stream = Arc::clone(state);
+    let mut on_chunk = |chunk: &[i16]| {
+        spec.push_pcm(chunk, |row, chunk_peak| {
+            let mut st = st_stream.lock().unwrap();
+            st.peak_pct = chunk_peak;
+            st.push_wf_row(row);
+            if !run_cb.load(Ordering::Relaxed)
+                || st.pending_dial_qsy.is_some()
+                || st.pending_backend_reload.is_some()
+                || st.pending_mode_switch
+            {
+                slot_run_cb.store(false, Ordering::Relaxed);
+            }
+        });
+    };
+
+    match backend.capture_12k_streaming(14.15, &slot_run, &mut on_chunk) {
+        Ok((pcm, peak_pct)) => {
+            if !running.load(Ordering::Relaxed) {
+                return;
+            }
+            let interrupted = {
+                let st = state.lock().unwrap();
+                st.pending_dial_qsy.is_some()
+                    || st.pending_backend_reload.is_some()
+                    || st.pending_mode_switch
+            };
+            if interrupted {
+                return;
+            }
+            let pcm24 = upsample_12k_to_24k_normalized(&pcm);
+            rx_ft8.reset();
+            rx_ft8.push_samples(&pcm24);
+            let mut out = [crate::ft8::Decoded::EMPTY; crate::ft8::MAX_DECODED];
+            let n_dec = rx_ft8.finish_slot(&mut out);
+
+            let mut upload_reqs = Vec::new();
+            let mut slot_new_worked = false;
+            let alert_tones = {
+                let mut st = state.lock().unwrap();
+                st.slots_rx += 1;
+                st.peak_pct = peak_pct;
+                let my_call = st.engine.my_call_disp.clone();
+                let my_base = my_call.split('/').next().unwrap_or(&my_call).to_string();
+                let dial_hz = st.engine.dial_hz;
+                let band = st.engine.band;
+                let utc_hms = format_utc_hms(utc_sec);
+
+                for d in &out[..n_dec] {
+                    st.frames_rx += 1;
+                    let msg = crate::ft8::unpack(&d.payload);
+                    let mut tb = [0u8; 32];
+                    let len = msg.format(&mut tb);
+                    let msg_str = std::str::from_utf8(&tb[..len]).unwrap_or("").to_string();
+
+                    let (de_call, grid_s, is_to_me, is_cq) = match &msg {
+                        Ft8Msg::Standard { to, to_len, de, de_len, extra, extra_len, is_cq, .. } => {
+                            let to_s = std::str::from_utf8(&to[..*to_len as usize]).unwrap_or("").trim();
+                            let de_s = std::str::from_utf8(&de[..*de_len as usize]).unwrap_or("").trim();
+                            let ex_s = std::str::from_utf8(&extra[..*extra_len as usize]).unwrap_or("").trim();
+                            let g = if ex_s.len() == 4
+                                && ex_s.as_bytes()[0].is_ascii_alphabetic()
+                                && ex_s.as_bytes()[1].is_ascii_alphabetic()
+                                && ex_s.as_bytes()[2].is_ascii_digit()
+                                && ex_s.as_bytes()[3].is_ascii_digit()
+                            {
+                                ex_s.to_string()
+                            } else {
+                                "----".to_string()
+                            };
+                            (
+                                de_s.to_string(),
+                                g,
+                                to_s.eq_ignore_ascii_case(&my_base),
+                                *is_cq,
+                            )
+                        }
+                        Ft8Msg::FreeText { .. } | Ft8Msg::Other { .. } => {
+                            ("TEXT".to_string(), "----".to_string(), false, false)
+                        }
+                    };
+
+                    let needed = if is_to_me {
+                        NeededTag::ToMe
+                    } else if is_cq {
+                        NeededTag::NewCall
+                    } else {
+                        NeededTag::Info
+                    };
+                    let raw_call = parse_call_and_suffix(&de_call)
+                        .map(|(c, _, _)| c)
+                        .unwrap_or(st.engine.my_call);
+
+                    st.heard.insert(
+                        0,
+                        HeardRow {
+                            utc_hms: utc_hms.clone(),
+                            snr_db: d.snr_db,
+                            audio_hz: d.audio_hz,
+                            call: de_call.clone(),
+                            raw_call,
+                            grid: grid_s.clone(),
+                            message: msg_str.clone(),
+                            slot,
+                            is_rx0_to_me: is_to_me,
+                            needed,
+                        },
+                    );
+                    if st.heard.len() > 250 {
+                        st.heard.truncate(250);
+                    }
+                    st.push_event(format!(
+                        "[{utc_hms}] FT8 {:+03}dB {:4}Hz  {}",
+                        d.snr_db, d.audio_hz, msg_str
+                    ));
+                    let _ = append_all_txt(
+                        &st.all_txt_path,
+                        utc_sec,
+                        dial_hz,
+                        "FT8",
+                        "RX",
+                        Some(d.snr_db),
+                        d.audio_hz,
+                        &msg_str,
+                    );
+
+                    if let Some(ft8_qso) = st.ft8.on_rx(&msg, d.snr_db, slot_parity, &my_call) {
+                        slot_new_worked = true;
+                        let qso = CompletedQso {
+                            utc_sec,
+                            dial_hz,
+                            band,
+                            peer: ft8_qso.peer.clone(),
+                            grid: ft8_qso.grid.clone(),
+                            rx_snr: ft8_qso.rx_snr,
+                            tx_snr: ft8_qso.tx_snr,
+                            mode60: false,
+                            digital_mode: DigitalMode::Ft8,
+                        };
+                        let _ = append_adif_qso(
+                            &st.log_path,
+                            &qso,
+                            &st.engine.my_call_disp,
+                            &st.engine.my_grid_str,
+                        );
+                        st.push_event(format!(
+                            "[{utc_hms}] FT8 QSO LOGGED: {} {} (rx {:+} / tx {:+})",
+                            qso.peer, qso.grid, qso.rx_snr, qso.tx_snr
+                        ));
+                        if st.auto_upload_qso && !st.spot_key.trim().is_empty() {
+                            let adif = format_single_adif_qso(
+                                &qso,
+                                &st.engine.my_call_disp,
+                                &st.engine.my_grid_str,
+                            );
+                            upload_reqs.push((
+                                derive_upload_url(&st.spot_url),
+                                st.spot_key.clone(),
+                                st.engine.my_call_disp.clone(),
+                                qso.peer.clone(),
+                                adif,
+                            ));
+                        }
+                        st.qso_log.insert(0, qso);
+                    } else if is_cq
+                        && st.tx_enabled
+                        && st.ft8.stage == Ft8Stage::Idle
+                        && st.engine.auto_answer == AutoAnswer::AllCqs
+                        && !de_call.eq_ignore_ascii_case(&my_base)
+                        && !de_call.is_empty()
+                    {
+                        st.ft8.pounce(&de_call, &grid_s, d.snr_db, slot_parity);
+                    }
+                }
+                st.alert_tones
+            };
+            for (url, key, call, peer, adif) in upload_reqs {
+                spawn_single_qso_upload(Arc::clone(state), utc_sec, url, key, call, peer, adif);
+            }
+            if alert_tones && slot_new_worked {
+                play_alert_tone(AlertTone::NewWorked);
+            }
+        }
+        Err(e) => {
+            state.lock().unwrap().push_event(format!("FT8 RX err: {e}"));
+            thread::sleep(Duration::from_millis(500));
+        }
+    }
+}
+
+fn run_wspr_slot(
+    backend: &mut ActiveBackend,
+    rx_wspr: &mut WsprReceiver,
+    spec: &mut SpectrumAnalyzer,
+    state: &Arc<Mutex<SharedNodeState>>,
+    running: &Arc<AtomicBool>,
+    slot: u64,
+    utc_sec: u64,
+) {
+    let (tx_plan, tx_hz, dry_tx) = {
+        let mut st = state.lock().unwrap();
+        if st.tx_enabled
+            && st.tx_watchdog_secs > 0
+            && st.tx_watchdog_reset_at.elapsed().as_secs() >= st.tx_watchdog_secs
+        {
+            st.tx_enabled = false;
+            st.wspr.beacon_on = false;
+            let mins = st.tx_watchdog_secs / 60;
+            st.push_event(format!(
+                "[{}] TX Watchdog expired ({}m) — WSPR beacon stopped",
+                format_utc_hms(utc_sec),
+                mins
+            ));
+        }
+        let my_call = st.engine.my_call_disp.clone();
+        let my_grid = st.engine.my_grid_str.clone();
+        let plan = if st.tx_enabled {
+            st.wspr.plan_tx(&my_call, &my_grid)
+        } else {
+            None
+        };
+        (plan, st.wspr.tx_audio_hz, st.dry_tx)
+    };
+
+    if let Some((tones, summary)) = tx_plan {
+        {
+            let mut st = state.lock().unwrap();
+            st.phase = if dry_tx { SlotPhase::DryTx } else { SlotPhase::Tx };
+            st.phase_note = summary.clone();
+            st.last_tx_summary = summary.clone();
+            st.push_event(format!(
+                "[{}] {} {}",
+                format_utc_hms(utc_sec),
+                if dry_tx { "DRY-TX" } else { "TX    " },
+                summary
+            ));
+            let dir = if dry_tx { "DRY-TX" } else { "TX" };
+            let _ = append_all_txt(
+                &st.all_txt_path,
+                utc_sec,
+                st.engine.dial_hz,
+                "WSPR",
+                dir,
+                None,
+                tx_hz,
+                &summary,
+            );
+        }
+        // Standard WSPR-2 starts at +1.000 s into the even 2-minute UTC window
+        let into = utc_now_ms() % 120_000;
+        let mut tx_ok = true;
+        if into < 1_000 && !sleep_while_tx_allowed(1_000 - into, running, state) {
+            tx_ok = false;
+        }
+        if tx_ok {
+            if let Err(e) = backend.transmit_wspr(&tones, tx_hz, running) {
+                state.lock().unwrap().push_event(format!("WSPR TX err: {e}"));
+                tx_ok = false;
+            }
+        }
+        spec.blank_next_rx_rows(5);
+        if tx_ok {
+            state.lock().unwrap().slots_tx += 1;
+        }
+        return;
+    }
+
+    // WSPR-2 RX slot (115.5 s capture -> 24 kHz -> WsprReceiver)
+    {
+        let mut st = state.lock().unwrap();
+        st.phase = SlotPhase::Rx;
+        st.phase_note = format!(
+            "WSPR Listening {:.4} MHz ({})",
+            st.engine.dial_hz as f64 / 1e6,
+            st.engine.band.label()
+        );
+    }
+    spec.mark_slot_boundary();
+    let slot_run = Arc::new(AtomicBool::new(true));
+    let slot_run_cb = Arc::clone(&slot_run);
+    let run_cb = Arc::clone(running);
+    let st_stream = Arc::clone(state);
+    let mut on_chunk = |chunk: &[i16]| {
+        spec.push_pcm(chunk, |row, chunk_peak| {
+            let mut st = st_stream.lock().unwrap();
+            st.peak_pct = chunk_peak;
+            st.push_wf_row(row);
+            if !run_cb.load(Ordering::Relaxed)
+                || st.pending_dial_qsy.is_some()
+                || st.pending_backend_reload.is_some()
+                || st.pending_mode_switch
+            {
+                slot_run_cb.store(false, Ordering::Relaxed);
+            }
+        });
+    };
+
+    match backend.capture_12k_streaming(115.5, &slot_run, &mut on_chunk) {
+        Ok((pcm, peak_pct)) => {
+            if !running.load(Ordering::Relaxed) {
+                return;
+            }
+            let interrupted = {
+                let st = state.lock().unwrap();
+                st.pending_dial_qsy.is_some()
+                    || st.pending_backend_reload.is_some()
+                    || st.pending_mode_switch
+            };
+            if interrupted {
+                return;
+            }
+            let pcm24 = upsample_12k_to_24k_normalized(&pcm);
+            rx_wspr.reset();
+            rx_wspr.push_24k(&pcm24);
+            let mut out = [crate::wspr::Decoded::EMPTY; crate::wspr::MAX_DECODED];
+            let n_dec = rx_wspr.finish_slot(&mut out);
+
+            let mut st = state.lock().unwrap();
+            st.slots_rx += 1;
+            st.peak_pct = peak_pct;
+            let dial_hz = st.engine.dial_hz;
+            let utc_hms = format_utc_hms(utc_sec);
+
+            for d in &out[..n_dec] {
+                st.frames_rx += 1;
+                let call = std::str::from_utf8(&d.msg.call[..d.msg.call_len as usize])
+                    .unwrap_or("")
+                    .trim()
+                    .to_string();
+                let grid = std::str::from_utf8(&d.msg.grid).unwrap_or("----").to_string();
+                let msg_str = format!("{call} {grid} {}dBm", d.msg.dbm);
+                let raw_call = parse_call_and_suffix(&call)
+                    .map(|(c, _, _)| c)
+                    .unwrap_or(st.engine.my_call);
+                let audio_hz = (d.audio_dhz + 5) / 10;
+
+                st.heard.insert(
+                    0,
+                    HeardRow {
+                        utc_hms: utc_hms.clone(),
+                        snr_db: d.snr_db,
+                        audio_hz,
+                        call: call.clone(),
+                        raw_call,
+                        grid: grid.clone(),
+                        message: msg_str.clone(),
+                        slot,
+                        is_rx0_to_me: false,
+                        needed: NeededTag::Info,
+                    },
+                );
+                if st.heard.len() > 250 {
+                    st.heard.truncate(250);
+                }
+                st.push_event(format!(
+                    "[{utc_hms}] WSPR {:+03}dB {:4}Hz  {}",
+                    d.snr_db, audio_hz, msg_str
+                ));
+                let _ = append_all_txt(
+                    &st.all_txt_path,
+                    utc_sec,
+                    dial_hz,
+                    "WSPR",
+                    "RX",
+                    Some(d.snr_db),
+                    audio_hz,
+                    &msg_str,
+                );
+            }
+        }
+        Err(e) => {
+            state.lock().unwrap().push_event(format!("WSPR RX err: {e}"));
+            thread::sleep(Duration::from_millis(500));
         }
     }
 }

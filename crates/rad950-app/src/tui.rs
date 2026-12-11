@@ -59,17 +59,15 @@ fn tui_loop(
                 };
 
                 let header = format!(
-                    " RAD950 | {} [{}] | {:.3} MHz ({}) | Subch {} ({} Hz) | {} | TX:{} {} | 60s:{} | Hunt:{} | RDV:{} | {:?}",
+                    " {} | {} [{}] | {:.4} MHz ({}) | {} | TX:{} {} | Hunt:{} | RDV:{} | {:?}",
+                    st.digital_mode.label(),
                     st.engine.my_call_disp,
                     st.engine.my_grid_str,
                     st.engine.dial_hz as f64 / 1e6,
                     st.engine.band.label(),
-                    st.engine.preferred_subch,
-                    SUBCHANNELS_HZ[st.engine.preferred_subch],
                     st.engine.mode.label(),
                     if st.tx_enabled { "ON" } else { "OFF" },
                     if st.dry_tx { "(DRY)" } else { "(LIVE)" },
-                    if st.engine.mode60 { "ON" } else { "OFF" },
                     st.engine.auto_answer.label(),
                     if st.engine.rdv_follow { "ON" } else { "OFF" },
                     st.phase
@@ -127,7 +125,7 @@ fn tui_loop(
                 f.render_widget(ev_list, body[1]);
 
                 let footer = Paragraph::new(
-                    " [t] TX On/Off  [d] Dry-TX  [r] Run Even/Odd/Mon  [h] Hunter  [v] Rendezvous  [6] RAD950-60  [b] Band  [s] Subch  [Enter] Pounce  [q] Quit",
+                    " [t] TX  [d] Dry-TX  [m] Mode (RAD950/60/FT8/WSPR)  [r] Run  [h] Hunter  [v] RDV  [b] Band  [s] Subch  [Enter] Answer  [q] Quit",
                 )
                 .style(Style::default().fg(Color::Cyan));
                 f.render_widget(footer, chunks[2]);
@@ -151,7 +149,12 @@ fn tui_loop(
                     KeyCode::Enter => {
                         let mut st = state.lock().unwrap();
                         if let Some(h) = st.heard.get(sel).cloned() {
-                            if st.engine.pounce_peer(h.raw_call, h.grid, h.snr_db, h.slot, h.is_rx0_to_me) {
+                            if st.digital_mode == rad950_node::engine::DigitalMode::Ft8 {
+                                st.ft8.pounce(&h.call, &h.grid, h.snr_db, (h.slot & 1) as u8);
+                                st.tx_enabled = true;
+                                st.reset_watchdog();
+                                st.push_event(format!("FT8 Calling -> {}", h.call));
+                            } else if st.engine.pounce_peer(h.raw_call, h.grid, h.snr_db, h.slot, h.is_rx0_to_me) {
                                 st.tx_enabled = true;
                                 st.reset_watchdog();
                                 st.push_event(format!("Pounce queued -> {}", h.call));
@@ -188,10 +191,10 @@ fn tui_loop(
                         st.engine.rdv_follow = on;
                         st.engine.rdv_call_listen = on;
                     }
-                    KeyCode::Char('6') => {
+                    KeyCode::Char('m') | KeyCode::Char('6') => {
                         let mut st = state.lock().unwrap();
-                        let on = !st.engine.mode60;
-                        st.engine.set_mode60(on);
+                        let next = st.digital_mode.next();
+                        st.set_digital_mode(next);
                     }
                     KeyCode::Char('s') => {
                         let mut st = state.lock().unwrap();
@@ -199,13 +202,11 @@ fn tui_loop(
                     }
                     KeyCode::Char('b') => {
                         let mut st = state.lock().unwrap();
-                        let next = match st.engine.band {
-                            Band::B10m => Band::B12m,
-                            Band::B12m => Band::B15m,
-                            Band::B15m => Band::B17m,
-                            _ => Band::B10m,
-                        };
-                        st.pending_dial_qsy = Some(next.dial_hz());
+                        let dm = st.digital_mode;
+                        let bands = Band::bands_for_mode(dm);
+                        let pos = bands.iter().position(|&b| b == st.engine.band).unwrap_or(0);
+                        let next = bands[(pos + 1) % bands.len()];
+                        st.pending_dial_qsy = Some(next.dial_hz_for_mode(dm));
                     }
                     _ => {}
                 }

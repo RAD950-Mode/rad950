@@ -402,9 +402,40 @@ impl TciBackend {
         self.transmit_wave_48k(wave, running)
     }
 
+    pub fn transmit_ft8(
+        &mut self,
+        tones: &[u8; crate::ft8::N_SYMBOLS],
+        audio_hz: u16,
+        running: &AtomicBool,
+    ) -> Result<(), String> {
+        let wave = crate::ft8::synth_ft8_f32(
+            tones,
+            audio_hz as f64,
+            48_000,
+            self.cfg.tx_gain.clamp(0.05, 0.95),
+        );
+        self.transmit_wave_48k(wave, running)
+    }
+
+    pub fn transmit_wspr(
+        &mut self,
+        tones: &[u8; crate::wspr::N_SYMBOLS],
+        audio_hz: u16,
+        running: &AtomicBool,
+    ) -> Result<(), String> {
+        let wave = crate::wspr::synth_wspr_f32(
+            tones,
+            audio_hz as f64,
+            48_000,
+            self.cfg.tx_gain.clamp(0.05, 0.95),
+        );
+        self.transmit_wave_48k(wave, running)
+    }
+
     fn transmit_wave_48k(&mut self, mut wave: Vec<f32>, running: &AtomicBool) -> Result<(), String> {
+        let wave_secs = (wave.len() as f64 / 48_000.0).max(1.0);
         if self.cfg.dry_tx {
-            let deadline = Instant::now() + Duration::from_millis(8800);
+            let deadline = Instant::now() + Duration::from_secs_f64(wave_secs);
             while running.load(Ordering::Relaxed) && Instant::now() < deadline {
                 // Keep draining incoming TCI RX audio frames during Dry TX so the TCP
                 // receive buffer never backs up and fast-forwards the waterfall afterward.
@@ -420,7 +451,7 @@ impl TciBackend {
 
         self.send_text("trx:0,true;")?;
         let mut cursor = 0usize;
-        let deadline = Instant::now() + Duration::from_secs(11);
+        let deadline = Instant::now() + Duration::from_secs_f64(wave_secs + 4.0);
         let mut tx_err: Option<String> = None;
 
         while running.load(Ordering::Relaxed) && cursor < wave.len() && Instant::now() < deadline {

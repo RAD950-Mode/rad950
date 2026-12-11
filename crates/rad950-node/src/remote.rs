@@ -20,9 +20,10 @@ use tungstenite::stream::MaybeTlsStream;
 use tungstenite::{connect, Error as WsError, Message, WebSocket};
 use urad950::SUBCHANNELS_HZ;
 
-use crate::engine::{AutoAnswer, Band, OpMode};
+use crate::engine::{AutoAnswer, Band, DigitalMode, OpMode};
 use crate::runner::{SharedNodeState, SlotPhase};
 use crate::spectrum::{RowMarker, WaterfallRow, WF_BINS};
+use crate::wspr::WsprDuty;
 
 const WF_FRAME_TYPE: u8 = 0x01;
 const WF_FRAME_BYTES: usize = 2 + WF_BINS; // 386 bytes
@@ -51,6 +52,7 @@ struct RemoteQsoItem {
     rx_snr: i8,
     tx_snr: i8,
     mode60: bool,
+    mode: String,
 }
 
 #[derive(Serialize)]
@@ -68,6 +70,16 @@ struct RemoteStateSnapshot {
     subch: usize,
     subch_hz: u16,
     mode60: bool,
+    digital_mode: &'static str,
+    slot_ms: u64,
+    ft8_stage: &'static str,
+    ft8_tx_hz: u16,
+    ft8_free_text: String,
+    wspr_beacon: bool,
+    wspr_duty: &'static str,
+    wspr_dbm: u8,
+    wspr_tx_hz: u16,
+    wspr_tx_count: u32,
     op_mode: &'static str,
     auto_answer: &'static str,
     rdv_follow: bool,
@@ -245,6 +257,7 @@ fn build_state_snapshot(st: &SharedNodeState) -> RemoteStateSnapshot {
             rx_snr: q.rx_snr,
             tx_snr: q.tx_snr,
             mode60: q.mode60,
+            mode: q.digital_mode.label().to_string(),
         })
         .collect();
 
@@ -265,6 +278,16 @@ fn build_state_snapshot(st: &SharedNodeState) -> RemoteStateSnapshot {
         subch,
         subch_hz: SUBCHANNELS_HZ[subch],
         mode60: st.engine.mode60,
+        digital_mode: st.digital_mode.id(),
+        slot_ms: st.digital_mode.slot_ms(),
+        ft8_stage: st.ft8.stage.label(),
+        ft8_tx_hz: st.ft8.tx_audio_hz,
+        ft8_free_text: st.ft8.free_text.clone(),
+        wspr_beacon: st.wspr.beacon_on,
+        wspr_duty: st.wspr.duty.label(),
+        wspr_dbm: st.wspr.tx_dbm,
+        wspr_tx_hz: st.wspr.tx_audio_hz,
+        wspr_tx_count: st.wspr.tx_count,
         op_mode: op_mode_key(st.engine.mode),
         auto_answer: auto_answer_key(st.engine.auto_answer),
         rdv_follow: st.engine.rdv_follow,
@@ -303,6 +326,14 @@ struct StateFingerprint {
     dial_hz: u64,
     subch: usize,
     mode60: bool,
+    digital_mode: u8,
+    ft8_stage: u8,
+    ft8_tx_hz: u16,
+    wspr_beacon: bool,
+    wspr_duty: u8,
+    wspr_dbm: u8,
+    wspr_tx_hz: u16,
+    wspr_tx_count: u32,
     op_mode: u8,
     auto_answer: u8,
     rdv_follow: bool,
@@ -325,6 +356,14 @@ fn fingerprint(st: &SharedNodeState) -> StateFingerprint {
         dial_hz: st.engine.dial_hz,
         subch: st.engine.preferred_subch,
         mode60: st.engine.mode60,
+        digital_mode: st.digital_mode as u8,
+        ft8_stage: st.ft8.stage as u8,
+        ft8_tx_hz: st.ft8.tx_audio_hz,
+        wspr_beacon: st.wspr.beacon_on,
+        wspr_duty: st.wspr.duty as u8,
+        wspr_dbm: st.wspr.tx_dbm,
+        wspr_tx_hz: st.wspr.tx_audio_hz,
+        wspr_tx_count: st.wspr.tx_count,
         op_mode: st.engine.mode as u8,
         auto_answer: st.engine.auto_answer as u8,
         rdv_follow: st.engine.rdv_follow,
@@ -355,17 +394,17 @@ fn handle_remote_command(
 
     match cmd {
         "halt_tx" => {
-            st.tx_enabled = false;
-            st.engine.set_mode(OpMode::Monitor);
+            st.halt_all_tx();
             *remote_armed_tx = false;
             st.push_event("Web Remote: HALT TX -> Monitor".to_string());
             (true, None)
         }
         "set_band" => {
             let band_str = msg.get("band").and_then(|v| v.as_str()).unwrap_or("");
-            if let Some((band, hz)) = Band::parse(band_str) {
+            if let Some((band, _)) = Band::parse(band_str) {
+                let hz = band.dial_hz_for_mode(st.digital_mode);
                 st.pending_dial_qsy = Some(hz);
-                st.push_event(format!("Web Remote: Band -> {} ({:.3} MHz)", band.label(), hz as f64 / 1e6));
+                st.push_event(format!("Web Remote: Band -> {} ({:.4} MHz)", band.label(), hz as f64 / 1e6));
                 (true, None)
             } else {
                 (false, Some(format!("Unknown band: {band_str}")))
@@ -395,14 +434,90 @@ fn handle_remote_command(
         }
         "set_mode60" => {
             if let Some(m60) = msg.get("mode60").and_then(|v| v.as_bool()) {
-                st.engine.set_mode60(m60);
-                st.push_event(format!(
-                    "Web Remote: Mode -> {}",
-                    if m60 { "RAD950-60 (1-Min)" } else { "RAD950 (10s)" }
-                ));
+                st.set_digital_mode(if m60 { DigitalMode::Rad950_60 } else { DigitalMode::Rad950 });
                 (true, None)
             } else {
                 (false, Some("Missing mode60".to_string()))
+            }
+        }
+        "set_digital_mode" => {
+            let m_str = msg.get("mode").and_then(|v| v.as_str()).unwrap_or("");
+            if let Some(mode) = DigitalMode::parse(m_str) {
+                st.set_digital_mode(mode);
+                (true, None)
+            } else {
+                (false, Some(format!("Unknown digital mode: {m_str}")))
+            }
+        }
+        "set_ft8_tx_hz" => {
+            if let Some(hz) = msg.get("hz").and_then(|v| v.as_u64()) {
+                st.ft8.tx_audio_hz = (hz as u16).clamp(350, 1850);
+                (true, None)
+            } else {
+                (false, Some("Missing hz".to_string()))
+            }
+        }
+        "set_ft8_free_text" => {
+            if let Err(e) = require_tx(st.web_remote_allow_tx) {
+                return (false, Some(e));
+            }
+            let text = msg.get("text").and_then(|v| v.as_str()).unwrap_or("").trim();
+            if text.is_empty() {
+                return (false, Some("Free text cannot be empty".to_string()));
+            }
+            let parity = msg.get("parity").and_then(|v| v.as_u64()).unwrap_or(0) as u8;
+            st.ft8.start_free_text(text, parity);
+            st.tx_enabled = true;
+            *remote_armed_tx = true;
+            st.reset_watchdog();
+            let ft_msg = st.ft8.free_text.clone();
+            st.push_event(format!("Web Remote: FT8 Free-Text -> {ft_msg}"));
+            (true, None)
+        }
+        "set_wspr_beacon" => {
+            if let Some(on) = msg.get("enabled").and_then(|v| v.as_bool()) {
+                if on {
+                    if let Err(e) = require_tx(st.web_remote_allow_tx) {
+                        return (false, Some(e));
+                    }
+                    st.tx_enabled = true;
+                    *remote_armed_tx = true;
+                    st.reset_watchdog();
+                }
+                st.wspr.beacon_on = on;
+                st.wspr.slots_until_tx = 0;
+                st.push_event(format!("Web Remote: WSPR Beacon -> {}", if on { "ON" } else { "OFF" }));
+                (true, None)
+            } else {
+                (false, Some("Missing enabled".to_string()))
+            }
+        }
+        "set_wspr_duty" => {
+            let d_str = msg.get("duty").and_then(|v| v.as_str()).unwrap_or("");
+            if let Some(d) = WsprDuty::parse(d_str) {
+                st.wspr.duty = d;
+                st.push_event(format!("Web Remote: WSPR Duty -> {}", d.label()));
+                (true, None)
+            } else {
+                (false, Some(format!("Invalid WSPR duty: {d_str}")))
+            }
+        }
+        "set_wspr_dbm" => {
+            if let Some(dbm) = msg.get("dbm").and_then(|v| v.as_u64()) {
+                let d = (dbm as u8).min(60);
+                st.wspr.tx_dbm = d;
+                st.push_event(format!("Web Remote: WSPR Power -> {d} dBm"));
+                (true, None)
+            } else {
+                (false, Some("Missing dbm".to_string()))
+            }
+        }
+        "set_wspr_tx_hz" => {
+            if let Some(hz) = msg.get("hz").and_then(|v| v.as_u64()) {
+                st.wspr.tx_audio_hz = (hz as u16).clamp(1400, 1600);
+                (true, None)
+            } else {
+                (false, Some("Missing hz".to_string()))
             }
         }
         "clear_heard" => {
@@ -451,6 +566,19 @@ fn handle_remote_command(
                 }
             }
             st.engine.set_mode(next_mode);
+            if st.digital_mode == DigitalMode::Ft8 {
+                match next_mode {
+                    OpMode::Monitor => st.ft8.stop(),
+                    OpMode::AutoCqEven => st.ft8.start_cq(0),
+                    OpMode::AutoCqOdd => st.ft8.start_cq(1),
+                    OpMode::Pounce => {}
+                }
+            } else if st.digital_mode == DigitalMode::Wspr {
+                st.wspr.beacon_on = next_mode != OpMode::Monitor;
+                if st.wspr.beacon_on {
+                    st.wspr.slots_until_tx = 0;
+                }
+            }
             st.reset_watchdog();
             st.push_event(format!("Web Remote: Mode -> {}", next_mode.label()));
             (true, None)
@@ -498,7 +626,14 @@ fn handle_remote_command(
             let idx = msg.get("idx").and_then(|v| v.as_u64()).map(|n| n as usize);
             let target = idx.and_then(|i| st.heard.get(i).cloned());
             if let Some(h) = target {
-                if st.engine.pounce_peer(h.raw_call, h.grid, h.snr_db, h.slot, h.is_rx0_to_me) {
+                if st.digital_mode == DigitalMode::Ft8 {
+                    st.ft8.pounce(&h.call, &h.grid, h.snr_db, (h.slot & 1) as u8);
+                    st.tx_enabled = true;
+                    *remote_armed_tx = true;
+                    st.reset_watchdog();
+                    st.push_event(format!("Web Remote: FT8 Calling -> {}", h.call));
+                    (true, None)
+                } else if st.engine.pounce_peer(h.raw_call, h.grid, h.snr_db, h.slot, h.is_rx0_to_me) {
                     st.tx_enabled = true;
                     *remote_armed_tx = true;
                     st.reset_watchdog();

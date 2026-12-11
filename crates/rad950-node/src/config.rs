@@ -11,7 +11,7 @@ use std::path::PathBuf;
 use serde::{Deserialize, Serialize};
 
 use crate::audio::AudioConfig;
-use crate::engine::{AutoAnswer, Band};
+use crate::engine::{AutoAnswer, Band, DigitalMode};
 use crate::hackrf::HackrfConfig;
 use crate::hamlib::HamlibConfig;
 use crate::rt950::Rt950Config;
@@ -27,6 +27,11 @@ pub struct SavedConfig {
     pub dial_hz: Option<u64>,
     pub subch: usize,
     pub mode60: bool,
+    pub digital_mode: String,
+    pub ft8_tx_hz: u16,
+    pub wspr_duty: String,
+    pub wspr_dbm: u8,
+    pub wspr_tx_hz: u16,
     pub auto_answer: String,
     pub rdv_follow: bool,
     pub rdv_call_listen: bool,
@@ -124,6 +129,11 @@ impl Default for SavedConfig {
             dial_hz: None,
             subch: 4,
             mode60: false,
+            digital_mode: String::new(),
+            ft8_tx_hz: 1200,
+            wspr_duty: "33".to_string(),
+            wspr_dbm: 27,
+            wspr_tx_hz: 1500,
             auto_answer: "off".to_string(),
             rdv_follow: false,
             rdv_call_listen: false,
@@ -200,11 +210,25 @@ impl SavedConfig {
         fs::write(path, body).map_err(|e| format!("write {}: {e}", path.display()))
     }
 
+    pub fn resolved_digital_mode(&self) -> DigitalMode {
+        if !self.digital_mode.trim().is_empty() {
+            if let Some(m) = DigitalMode::parse(&self.digital_mode) {
+                return m;
+            }
+        }
+        if self.mode60 {
+            DigitalMode::Rad950_60
+        } else {
+            DigitalMode::Rad950
+        }
+    }
+
     pub fn to_node_config(&self) -> Result<NodeConfig, String> {
+        let digital_mode = self.resolved_digital_mode();
         let dial_hz = self.dial_hz.unwrap_or_else(|| {
             Band::parse(&self.band)
-                .map(|(_, hz)| hz)
-                .unwrap_or(18_104_000)
+                .map(|(b, _)| b.dial_hz_for_mode(digital_mode))
+                .unwrap_or_else(|| Band::B17m.dial_hz_for_mode(digital_mode))
         });
         let auto_answer = AutoAnswer::parse(&self.auto_answer).unwrap_or(AutoAnswer::Off);
         let backend = match self.backend.trim().to_ascii_lowercase().as_str() {
@@ -267,7 +291,13 @@ impl SavedConfig {
             grid: self.grid.clone(),
             dial_hz,
             subch: self.subch,
-            mode60: self.mode60,
+            mode60: digital_mode == DigitalMode::Rad950_60,
+            digital_mode,
+            ft8_tx_hz: self.ft8_tx_hz.clamp(350, 1850),
+            wspr_duty: crate::wspr::WsprDuty::parse(&self.wspr_duty)
+                .unwrap_or(crate::wspr::WsprDuty::Pct33),
+            wspr_dbm: self.wspr_dbm.min(60),
+            wspr_tx_hz: self.wspr_tx_hz.clamp(1400, 1600),
             auto_answer,
             rdv_follow: self.rdv_follow,
             rdv_call_listen: self.rdv_call_listen,

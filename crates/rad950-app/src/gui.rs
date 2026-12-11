@@ -8,8 +8,9 @@ use eframe::egui;
 use rad950_node::alert::{play_alert_tone, AlertTone};
 use rad950_node::audio::list_audio_devices;
 use rad950_node::config::{generate_station_name, SavedConfig};
-use rad950_node::engine::{parse_call_and_suffix, parse_grid, AutoAnswer, Band, OpMode};
+use rad950_node::engine::{parse_call_and_suffix, parse_grid, AutoAnswer, Band, DigitalMode, OpMode};
 use rad950_node::runner::{format_utc_hms, trigger_full_log_sync, NeededTag, SharedNodeState, SlotPhase};
+use rad950_node::wspr::WsprDuty;
 
 use crate::assistant::{
     apply_changes_to_draft, describe_changes, render_markdown, AssistantPanel, ProposalState,
@@ -227,7 +228,7 @@ fn render_rdv_pill_widget(ui: &mut egui::Ui, st: &mut SharedNodeState, now_ms: u
     let hour_sec = utc_sec % 3600;
     let min = (hour_sec / 60) as u64;
 
-    let slot_len_sec: u64 = if st.engine.mode60 { 60 } else { 10 };
+    let slot_len_sec: u64 = st.digital_mode.slot_ms() / 1000;
     let slot_idx = utc_sec / slot_len_sec;
     let slot_rem = slot_len_sec - (utc_sec % slot_len_sec);
     let is_even = (slot_idx % 2) == 0;
@@ -582,6 +583,7 @@ struct Rad950Gui {
     rig_baud_str: String,
     applied_rig_model_str: String,
     applied_rig_baud_str: String,
+    ft8_free_text_input: String,
 }
 
 impl Rad950Gui {
@@ -607,6 +609,7 @@ impl Rad950Gui {
             applied_rig_baud_str: rig_baud_str.clone(),
             rig_model_str,
             rig_baud_str,
+            ft8_free_text_input: String::new(),
         }
     }
 
@@ -641,6 +644,11 @@ impl Rad950Gui {
             let st = self.state.lock().unwrap();
             self.draft.dry_tx = st.dry_tx;
             self.draft.mode60 = st.engine.mode60;
+            self.draft.digital_mode = st.digital_mode.id().to_string();
+            self.draft.ft8_tx_hz = st.ft8.tx_audio_hz;
+            self.draft.wspr_duty = st.wspr.duty.label().to_string();
+            self.draft.wspr_dbm = st.wspr.tx_dbm;
+            self.draft.wspr_tx_hz = st.wspr.tx_audio_hz;
             self.draft.subch = st.engine.preferred_subch;
             self.draft.band = st.engine.band.label().to_string();
             self.draft.rdv_follow = st.engine.rdv_follow;
@@ -729,18 +737,29 @@ impl eframe::App for Rad950Gui {
 
                     ui.label("Band:");
                     let mut cur_band = st.engine.band;
+                    let cur_dm = st.digital_mode;
+                    let selected_band_txt = if cur_dm == DigitalMode::Wspr {
+                        format!("{}  ({:.4} MHz)", cur_band.label(), st.engine.dial_hz as f64 / 1e6)
+                    } else {
+                        format!("{}  ({:.3} MHz)", cur_band.label(), st.engine.dial_hz as f64 / 1e6)
+                    };
                     egui::ComboBox::from_id_salt("band_cb")
-                        .width(172.0)
-                        .selected_text(format!("{}  ({:.3} MHz)", cur_band.label(), st.engine.dial_hz as f64 / 1e6))
+                        .width(184.0)
+                        .selected_text(selected_band_txt)
                         .show_ui(ui, |ui| {
-                            for b in [Band::B10m, Band::B12m, Band::B15m, Band::B17m, Band::B20m, Band::B40m] {
+                            for &b in Band::bands_for_mode(cur_dm) {
+                                let hz = b.dial_hz_for_mode(cur_dm);
                                 let suffix = if b.is_rt950_tx() { "" } else { " · RX on RT-950" };
-                                let lbl = format!("{}  ({:.3} MHz{})", b.label(), b.dial_hz() as f64 / 1e6, suffix);
+                                let lbl = if cur_dm == DigitalMode::Wspr {
+                                    format!("{}  ({:.4} MHz{})", b.label(), hz as f64 / 1e6, suffix)
+                                } else {
+                                    format!("{}  ({:.3} MHz{})", b.label(), hz as f64 / 1e6, suffix)
+                                };
                                 ui.selectable_value(&mut cur_band, b, lbl);
                             }
                         });
                     if cur_band != st.engine.band {
-                        st.pending_dial_qsy = Some(cur_band.dial_hz());
+                        st.pending_dial_qsy = Some(cur_band.dial_hz_for_mode(cur_dm));
                     }
 
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -859,84 +878,211 @@ impl eframe::App for Rad950Gui {
                     ui.checkbox(&mut st.dry_tx, "Dry TX")
                         .on_hover_text("Test mode: simulates TX timing without keying your radio. Uncheck for real on-air transmissions.");
 
-                    let mut m60 = st.engine.mode60;
-                    if ui
-                        .checkbox(&mut m60, "RAD950-60 (1-Min)")
-                        .on_hover_text("1-minute ultra-weak-signal mode (~8 dB more sensitive than 10s RAD-950)")
-                        .changed()
-                    {
-                        st.engine.set_mode60(m60);
-                    }
-
-                    ui.separator();
-                    ui.label("Mode:")
-                        .on_hover_text("Monitor (No Auto-CQ): listens without calling CQ (still allows Hunter, Auto-Pounce, or clicking a CQ when ENABLE TX is ON). Run Even/Odd: calls CQ automatically when ENABLE TX is ON.");
-                    let mut mode_sel = st.engine.mode;
-                    egui::ComboBox::from_id_salt("op_mode_cb")
-                        .width(156.0)
-                        .selected_text(op_mode_label(mode_sel))
+                    let mut dm_sel = st.digital_mode;
+                    let dm_label = |m: DigitalMode| match m {
+                        DigitalMode::Rad950 => "RAD950 (10s)",
+                        DigitalMode::Rad950_60 => "RAD950-60 (1-Min)",
+                        DigitalMode::Ft8 => "FT8 (15s)",
+                        DigitalMode::Wspr => "WSPR (2-Min)",
+                    };
+                    egui::ComboBox::from_id_salt("digital_mode_cb")
+                        .width(142.0)
+                        .selected_text(dm_label(dm_sel))
                         .show_ui(ui, |ui| {
-                            for m in [OpMode::Monitor, OpMode::AutoCqEven, OpMode::AutoCqOdd] {
-                                ui.selectable_value(&mut mode_sel, m, op_mode_label(m));
+                            for m in DigitalMode::ALL {
+                                ui.selectable_value(&mut dm_sel, m, dm_label(m));
                             }
                         });
-                    if mode_sel != st.engine.mode {
-                        st.engine.set_mode(mode_sel);
-                        st.reset_watchdog();
-                        st.push_event(format!("Mode -> {}", op_mode_label(mode_sel)));
+                    if dm_sel != st.digital_mode {
+                        st.set_digital_mode(dm_sel);
                     }
 
-                    ui.separator();
-                    let is_auto_pounce = st.engine.mode == OpMode::Monitor
-                        && st.engine.auto_answer == AutoAnswer::AllCqs;
-                    let ap_btn = egui::Button::new(
-                        egui::RichText::new(if is_auto_pounce { "Auto-Pounce ON" } else { "Auto-Pounce" })
-                            .strong()
-                            .color(if is_auto_pounce { egui::Color32::BLACK } else { egui::Color32::WHITE }),
-                    )
-                    .fill(if is_auto_pounce {
-                        egui::Color32::from_rgb(56, 214, 128)
-                    } else {
-                        egui::Color32::from_rgb(48, 56, 72)
-                    });
-                    if ui
-                        .add(ap_btn)
-                        .on_hover_text("Listen silently (never calls CQ) and automatically reply to incoming CQs while a control operator is present")
-                        .clicked()
-                    {
-                        if is_auto_pounce {
-                            st.engine.auto_answer = AutoAnswer::Off;
-                            st.push_event("Auto-Pounce OFF".to_string());
-                        } else {
-                            st.engine.set_mode(OpMode::Monitor);
-                            st.engine.auto_answer = AutoAnswer::AllCqs;
+                    if st.digital_mode == DigitalMode::Ft8 {
+                        ui.separator();
+                        ui.label("FT8:");
+                        let mut mode_sel = st.engine.mode;
+                        egui::ComboBox::from_id_salt("ft8_op_mode_cb")
+                            .width(146.0)
+                            .selected_text(op_mode_label(mode_sel))
+                            .show_ui(ui, |ui| {
+                                for m in [OpMode::Monitor, OpMode::AutoCqEven, OpMode::AutoCqOdd] {
+                                    ui.selectable_value(&mut mode_sel, m, op_mode_label(m));
+                                }
+                            });
+                        if mode_sel != st.engine.mode {
+                            st.engine.set_mode(mode_sel);
+                            match mode_sel {
+                                OpMode::Monitor => st.ft8.stop(),
+                                OpMode::AutoCqEven => st.ft8.start_cq(0),
+                                OpMode::AutoCqOdd => st.ft8.start_cq(1),
+                                OpMode::Pounce => {}
+                            }
                             st.reset_watchdog();
-                            st.push_event("Auto-Pounce ON (listening for CQs)".to_string());
                         }
-                    }
-
-                    ui.separator();
-                    ui.label("Hunter:");
-                    egui::ComboBox::from_id_salt("hunter_cb")
-                        .width(146.0)
-                        .selected_text(st.engine.auto_answer.label())
-                        .show_ui(ui, |ui| {
-                            for aa in [
-                                AutoAnswer::Off,
-                                AutoAnswer::NewGrid,
-                                AutoAnswer::NewBandGrid,
-                                AutoAnswer::AnyNeeded,
-                                AutoAnswer::AllCqs,
-                            ] {
-                                ui.selectable_value(&mut st.engine.auto_answer, aa, aa.label());
-                            }
+                        ui.label("TX Hz:");
+                        let mut hz = st.ft8.tx_audio_hz;
+                        if ui
+                            .add(egui::DragValue::new(&mut hz).range(350..=1850).speed(5).suffix(" Hz"))
+                            .changed()
+                        {
+                            st.ft8.tx_audio_hz = hz;
+                        }
+                        ui.label(
+                            egui::RichText::new(format!("[{}]", st.ft8.stage.label()))
+                                .small()
+                                .strong()
+                                .color(egui::Color32::from_rgb(100, 225, 225)),
+                        );
+                        ui.separator();
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.ft8_free_text_input)
+                                .desired_width(110.0)
+                                .char_limit(13)
+                                .hint_text("Free text (13)"),
+                        );
+                        if ui.button("Send").clicked() && !self.ft8_free_text_input.trim().is_empty() {
+                            let parity = ((now_ms / 15_000) & 1) as u8;
+                            st.ft8.start_free_text(&self.ft8_free_text_input, parity);
+                            st.tx_enabled = true;
+                            st.reset_watchdog();
+                        }
+                        if ui.button("SOS").on_hover_text("Queue FT8 Free-Text SOS with grid").clicked() {
+                            let g = st.engine.my_grid_str.clone();
+                            let msg = format!("SOS {g}");
+                            self.ft8_free_text_input = msg.clone();
+                            let parity = ((now_ms / 15_000) & 1) as u8;
+                            st.ft8.start_free_text(&msg, parity);
+                            st.tx_enabled = true;
+                            st.reset_watchdog();
+                        }
+                    } else if st.digital_mode == DigitalMode::Wspr {
+                        ui.separator();
+                        let b_on = st.wspr.beacon_on;
+                        let b_btn = egui::Button::new(
+                            egui::RichText::new(if b_on { "WSPR Beacon ON" } else { "WSPR Beacon OFF" })
+                                .strong()
+                                .color(if b_on { egui::Color32::BLACK } else { egui::Color32::WHITE }),
+                        )
+                        .fill(if b_on {
+                            egui::Color32::from_rgb(180, 130, 255)
+                        } else {
+                            egui::Color32::from_rgb(48, 56, 72)
                         });
+                        if ui.add(b_btn).clicked() {
+                            st.wspr.beacon_on = !b_on;
+                            if st.wspr.beacon_on {
+                                st.wspr.slots_until_tx = 0;
+                                st.reset_watchdog();
+                            }
+                        }
+                        ui.label("Duty:");
+                        let mut d_sel = st.wspr.duty;
+                        egui::ComboBox::from_id_salt("wspr_duty_cb")
+                            .width(68.0)
+                            .selected_text(d_sel.label())
+                            .show_ui(ui, |ui| {
+                                for d in [WsprDuty::Pct20, WsprDuty::Pct33, WsprDuty::Pct50, WsprDuty::Pct100] {
+                                    ui.selectable_value(&mut d_sel, d, d.label());
+                                }
+                            });
+                        st.wspr.duty = d_sel;
 
-                    ui.separator();
-                    render_rdv_pill_widget(ui, &mut st, now_ms);
-                    ui.separator();
-                    ui.checkbox(&mut st.cw_id, "CW ID")
-                        .on_hover_text("Send DE <CALL> RAD950.ORG in 22 WPM CW every 10 minutes on a CQ slot");
+                        ui.label("Power:");
+                        let mut dbm = st.wspr.tx_dbm;
+                        egui::ComboBox::from_id_salt("wspr_dbm_cb")
+                            .width(76.0)
+                            .selected_text(format!("{dbm} dBm"))
+                            .show_ui(ui, |ui| {
+                                for &p in &[10u8, 20, 23, 27, 30, 33, 37, 40] {
+                                    ui.selectable_value(&mut dbm, p, format!("{p} dBm"));
+                                }
+                            });
+                        st.wspr.tx_dbm = dbm;
+
+                        ui.label("TX Hz:");
+                        let mut whz = st.wspr.tx_audio_hz;
+                        if ui
+                            .add(egui::DragValue::new(&mut whz).range(1400..=1600).speed(2).suffix(" Hz"))
+                            .changed()
+                        {
+                            st.wspr.tx_audio_hz = whz;
+                        }
+                        ui.label(
+                            egui::RichText::new(format!("TXs: {}", st.wspr.tx_count))
+                                .small()
+                                .color(egui::Color32::from_rgb(200, 175, 255)),
+                        );
+                    } else {
+                        ui.separator();
+                        ui.label("Mode:")
+                            .on_hover_text("Monitor (No Auto-CQ): listens without calling CQ (still allows Hunter, Auto-Pounce, or clicking a CQ when ENABLE TX is ON). Run Even/Odd: calls CQ automatically when ENABLE TX is ON.");
+                        let mut mode_sel = st.engine.mode;
+                        egui::ComboBox::from_id_salt("op_mode_cb")
+                            .width(156.0)
+                            .selected_text(op_mode_label(mode_sel))
+                            .show_ui(ui, |ui| {
+                                for m in [OpMode::Monitor, OpMode::AutoCqEven, OpMode::AutoCqOdd] {
+                                    ui.selectable_value(&mut mode_sel, m, op_mode_label(m));
+                                }
+                            });
+                        if mode_sel != st.engine.mode {
+                            st.engine.set_mode(mode_sel);
+                            st.reset_watchdog();
+                            st.push_event(format!("Mode -> {}", op_mode_label(mode_sel)));
+                        }
+
+                        ui.separator();
+                        let is_auto_pounce = st.engine.mode == OpMode::Monitor
+                            && st.engine.auto_answer == AutoAnswer::AllCqs;
+                        let ap_btn = egui::Button::new(
+                            egui::RichText::new(if is_auto_pounce { "Auto-Pounce ON" } else { "Auto-Pounce" })
+                                .strong()
+                                .color(if is_auto_pounce { egui::Color32::BLACK } else { egui::Color32::WHITE }),
+                        )
+                        .fill(if is_auto_pounce {
+                            egui::Color32::from_rgb(56, 214, 128)
+                        } else {
+                            egui::Color32::from_rgb(48, 56, 72)
+                        });
+                        if ui
+                            .add(ap_btn)
+                            .on_hover_text("Listen silently (never calls CQ) and automatically reply to incoming CQs while a control operator is present")
+                            .clicked()
+                        {
+                            if is_auto_pounce {
+                                st.engine.auto_answer = AutoAnswer::Off;
+                                st.push_event("Auto-Pounce OFF".to_string());
+                            } else {
+                                st.engine.set_mode(OpMode::Monitor);
+                                st.engine.auto_answer = AutoAnswer::AllCqs;
+                                st.reset_watchdog();
+                                st.push_event("Auto-Pounce ON (listening for CQs)".to_string());
+                            }
+                        }
+
+                        ui.separator();
+                        ui.label("Hunter:");
+                        egui::ComboBox::from_id_salt("hunter_cb")
+                            .width(146.0)
+                            .selected_text(st.engine.auto_answer.label())
+                            .show_ui(ui, |ui| {
+                                for aa in [
+                                    AutoAnswer::Off,
+                                    AutoAnswer::NewGrid,
+                                    AutoAnswer::NewBandGrid,
+                                    AutoAnswer::AnyNeeded,
+                                    AutoAnswer::AllCqs,
+                                ] {
+                                    ui.selectable_value(&mut st.engine.auto_answer, aa, aa.label());
+                                }
+                            });
+
+                        ui.separator();
+                        render_rdv_pill_widget(ui, &mut st, now_ms);
+                        ui.separator();
+                        ui.checkbox(&mut st.cw_id, "CW ID")
+                            .on_hover_text("Send DE <CALL> RAD950.ORG in 22 WPM CW every 10 minutes on a CQ slot");
+                    }
                 });
             });
 
@@ -949,7 +1095,7 @@ impl eframe::App for Rad950Gui {
             )
             .show(ctx, |ui| {
                 let mut st = self.state.lock().unwrap();
-                let slot_ms_len = if st.engine.mode60 { 60_000u64 } else { 10_000u64 };
+                let slot_ms_len = st.digital_mode.slot_ms();
                 let elapsed_ms = now_ms % slot_ms_len;
                 let slot_num = now_ms / slot_ms_len;
                 let parity_lbl = if slot_num % 2 == 0 { "EVEN" } else { "ODD" };
@@ -970,21 +1116,32 @@ impl eframe::App for Rad950Gui {
                             ui.label(egui::RichText::new(phase_txt).strong().color(phase_fg));
                         });
 
-                    // 2. Mode pill (RAD950 10s = sleek navy/steel, RAD950-60 1-min = warm gold accent)
-                    let (mode_lbl, mode_bg, mode_border, mode_fg) = if st.engine.mode60 {
-                        (
-                            "RAD950-60",
-                            egui::Color32::from_rgb(56, 42, 18),
-                            egui::Color32::from_rgb(212, 154, 56),
-                            egui::Color32::from_rgb(255, 224, 145),
-                        )
-                    } else {
-                        (
+                    // 2. Mode pill (RAD950 = navy, RAD950-60 = gold, FT8 = teal, WSPR = violet)
+                    let (mode_lbl, mode_bg, mode_border, mode_fg) = match st.digital_mode {
+                        DigitalMode::Rad950 => (
                             "RAD950",
                             egui::Color32::from_rgb(20, 38, 68),
                             egui::Color32::from_rgb(66, 114, 182),
                             egui::Color32::from_rgb(220, 234, 252),
-                        )
+                        ),
+                        DigitalMode::Rad950_60 => (
+                            "RAD950-60",
+                            egui::Color32::from_rgb(56, 42, 18),
+                            egui::Color32::from_rgb(212, 154, 56),
+                            egui::Color32::from_rgb(255, 224, 145),
+                        ),
+                        DigitalMode::Ft8 => (
+                            "FT8",
+                            egui::Color32::from_rgb(16, 52, 58),
+                            egui::Color32::from_rgb(52, 190, 200),
+                            egui::Color32::from_rgb(180, 248, 252),
+                        ),
+                        DigitalMode::Wspr => (
+                            "WSPR",
+                            egui::Color32::from_rgb(44, 24, 68),
+                            egui::Color32::from_rgb(168, 104, 235),
+                            egui::Color32::from_rgb(232, 204, 255),
+                        ),
                     };
                     egui::Frame::new()
                         .fill(mode_bg)
@@ -1283,7 +1440,12 @@ impl Rad950Gui {
                             }
                             if let Some(idx) = pounce_req {
                                 let h = st.heard[idx].clone();
-                                if st.engine.pounce_peer(h.raw_call, h.grid, h.snr_db, h.slot, h.is_rx0_to_me) {
+                                if st.digital_mode == DigitalMode::Ft8 {
+                                    st.ft8.pounce(&h.call, &h.grid, h.snr_db, (h.slot & 1) as u8);
+                                    st.tx_enabled = true;
+                                    st.reset_watchdog();
+                                    st.push_event(format!("FT8 Calling -> {}", h.call));
+                                } else if st.engine.pounce_peer(h.raw_call, h.grid, h.snr_db, h.slot, h.is_rx0_to_me) {
                                     st.tx_enabled = true;
                                     st.reset_watchdog();
                                     st.push_event(format!("Pounce queued -> {}", h.call));
@@ -1385,7 +1547,7 @@ impl Rad950Gui {
                             .auto_shrink([false, false])
                             .show(ui, |ui| {
                                 for q in &st.qso_log {
-                                    let mode = if q.mode60 { "RAD950-60" } else { "RAD950" };
+                                    let mode = q.digital_mode.label();
                                     ui.label(
                                         egui::RichText::new(format!(
                                             "{}  {:>4}  {:<9}  {:<10}  {:<4}  {:+3} dB   {:+3} dB",
