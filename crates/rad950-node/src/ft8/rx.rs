@@ -1,10 +1,8 @@
-//! Streaming `no_std` FT8 receiver (`24 kHz -> 6.4 kHz` exact rational polyphase decimator,
-//! 1024-pt Hann-windowed real FFT = 6.25 Hz/bin, 3-bit packed `174 x 296` half-symbol waterfall,
-//! Costas sync search, and LDPC(174, 91) + CRC-14 decoding).
-//!
-//! Strictly `<= 21,864 B` so it fits inside Ferrite's shared `Decoder` union with zero extra RAM.
+//! Streaming desktop FT8 receiver (`24 kHz -> 6.4 kHz` exact rational polyphase decimator,
+//! 1024-pt Sine-windowed real FFT = 6.25 Hz/bin, full 8-bit linear-dB `186 x 448` half-symbol
+//! waterfall covering `200..3,000 Hz` and `14.88 s`, Costas sync search, LDPC(174, 91) BP +
+//! OSD-1/2 + CRC-14 decoding, and multi-pass SIC).
 
-use core::mem::ManuallyDrop;
 use super::ldpc::{decode_bp, decode_osd, encode_tones, BpScratch, OsdScratch, N_BITS, N_SYMBOLS};
 use super::tables::{COSTAS, POLY_24K_TO_6K4};
 use crate::dsp_math::{cfft, log2_q8, real_power};
@@ -15,27 +13,28 @@ pub const FFT_M: usize = 512; // 1024-pt real FFT -> exact 6.25 Hz/bin
 pub const FFT_N: usize = FFT_M * 2;
 pub const HALF_SYM: usize = FFT_N / 2; // 512 samples = 80 ms
 
-/// First bin: `48 * 6.25 Hz = 300.0 Hz`.
-pub const FIRST_BIN: usize = 48;
-/// Number of `6.25 Hz` bins: `256 * 6.25 Hz = 1,600 Hz` (`300..1,900 Hz` passband).
-pub const N_BINS: usize = 256;
-/// Number of `80 ms` half-symbol rows (`170 * 80 ms = 13.60 s`, `14` start positions covering `1.12 s` DT).
-pub const N_ROWS: usize = 170;
-const WF_CELLS: usize = N_ROWS * N_BINS; // 43,520 cells
-const WF_BYTES: usize = (WF_CELLS * 3).div_ceil(8); // 16,320 bytes
+/// First bin: `32 * 6.25 Hz = 200.0 Hz`.
+pub const FIRST_BIN: usize = 32;
+/// Number of `6.25 Hz` bins: `448 * 6.25 Hz = 2,800 Hz` (`200..3,000 Hz` full SSB passband).
+pub const N_BINS: usize = 448;
+/// Number of `80 ms` half-symbol rows (`186 * 80 ms = 14.88 s`, `30` start positions covering `-0.48..+1.84 s` DT).
+pub const N_ROWS: usize = 186;
+const WF_CELLS: usize = N_ROWS * N_BINS; // 83,328 bytes (81 KB)
+/// Waterfall cell baseline corresponding to the per-row passband median noise floor (`0.376 dB/LSB`, `+90 dB` headroom).
+const WF_FLOOR: i32 = 16;
 
-pub const MAX_DECODED: usize = 8;
+pub const MAX_DECODED: usize = 32;
 
 /// One decoded FT8 frame from a 15-second UTC slot.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Decoded {
     /// Raw 77-bit MSB-first FT8 payload (`payload[0..10]`).
     pub payload: [u8; 10],
-    /// Base tone frequency in Hz above USB dial (`300..2,100 Hz`).
+    /// Base tone frequency in Hz above USB dial (`200..2,950 Hz`).
     pub audio_hz: u16,
-    /// Estimated time offset relative to nominal `+0.50 s` FT8 start, in tenths of a second (`-5..+10`).
+    /// Estimated time offset relative to nominal `+0.50 s` FT8 start, in tenths of a second (`-5..+20`).
     pub dt_ds: i8,
-    /// Estimated SNR in dB (`-24..+10`, 2500 Hz reference).
+    /// Estimated SNR in dB (`-24..+25`, 2500 Hz reference).
     pub snr_db: i8,
 }
 
@@ -92,22 +91,9 @@ impl PolyResampler {
     }
 }
 
-/// Scratch space shared between streaming `pcm_ring` (`2,048 B`) and end-of-slot GF(2) `OsdScratch` (`2,184 B`).
-union PcmOrOsd {
-    pcm: [i16; FFT_N],
-    osd: ManuallyDrop<OsdScratch>,
-}
-
-/// Scratch space shared between streaming `on_half_symbol` FFT (`2,048 B`) and end-of-slot
-/// `finish_slot` LDPC belief propagation (`~1.4 KB`), keeping both functions' stack frames `< 300 B`.
-union Ft8Scratch {
-    fft_z: [i16; FFT_N],
-    bp: ManuallyDrop<BpScratch>,
-}
-
 pub struct Ft8Receiver {
     resamp: PolyResampler,
-    pcm_osd: PcmOrOsd,
+    pcm: [i16; FFT_N],
     pcm_pos: u16,
     sample_count: u32,
     rows: u16,
@@ -115,22 +101,24 @@ pub struct Ft8Receiver {
     wf_ready: bool,
     cur: [u8; N_BINS],
     llr: [i8; N_BITS],
-    scratch: Ft8Scratch,
-    /// Packed 3-bit unsigned waterfall (`N_ROWS * N_BINS` cells, `0..=7`, `16,320 B` + `8 B` tail pad for branchless u64 slice reads).
-    wf: [u8; WF_BYTES + 8],
+    fft_z: [i16; FFT_N],
+    bp: Box<BpScratch>,
+    osd: Box<OsdScratch>,
+    /// Uncompressed 8-bit linear-dB waterfall (`N_ROWS * N_BINS` cells, `0.376 dB/LSB`, median = `WF_FLOOR`).
+    wf: Box<[u8]>,
 }
 
-const _: () = assert!(core::mem::size_of::<Ft8Receiver>() <= 21_864);
-
-/// Inverse companding centroids (in `0.376 dB` log-power units) matching `on_half_symbol`'s
-/// non-linear 3-bit quantizer so `costas_score` and `extract_llrs` compute true dB log-likelihoods.
-const Q_DB: [i32; 8] = [0, 4, 9, 13, 18, 24, 31, 39];
+impl Default for Ft8Receiver {
+    fn default() -> Self {
+        Self::new()
+    }
+}
 
 impl Ft8Receiver {
-    pub const fn new() -> Self {
+    pub fn new() -> Self {
         Self {
             resamp: PolyResampler::new(),
-            pcm_osd: PcmOrOsd { pcm: [0; FFT_N] },
+            pcm: [0; FFT_N],
             pcm_pos: 0,
             sample_count: 0,
             rows: 0,
@@ -138,27 +126,21 @@ impl Ft8Receiver {
             wf_ready: false,
             cur: [0; N_BINS],
             llr: [0; N_BITS],
-            scratch: Ft8Scratch { fft_z: [0; FFT_N] },
-            wf: [0; WF_BYTES + 8],
+            fft_z: [0; FFT_N],
+            bp: Box::new(BpScratch::new()),
+            osd: Box::new(OsdScratch::new()),
+            wf: vec![WF_FLOOR as u8; WF_CELLS + 1].into_boxed_slice(),
         }
-    }
-
-    /// Zero-initialize in-place without a large stack temporary.
-    ///
-    /// # Safety
-    /// `dst` must be valid for writes and properly aligned for `Ft8Receiver`.
-    pub unsafe fn init_in_place(dst: *mut Self) {
-        core::ptr::write_bytes(dst, 0, 1);
     }
 
     pub fn reset(&mut self) {
         self.resamp.reset();
-        unsafe { self.pcm_osd.pcm.fill(0) };
+        self.pcm.fill(0);
         self.pcm_pos = 0;
         self.sample_count = 0;
         self.rows = 0;
         self.wf_ready = false;
-        self.wf.fill(0);
+        self.wf.fill(WF_FLOOR as u8);
     }
 
     pub fn take_wf_col(&mut self) -> Option<[u8; 12]> {
@@ -175,54 +157,38 @@ impl Ft8Receiver {
     }
 
     #[inline(always)]
-    fn get_cell(&self, row: usize, bin: usize) -> u8 {
-        let bit_pos = ((row << 8) + bin) * 3;
-        let byte_i = bit_pos >> 3;
-        let shift = bit_pos & 7;
-        let w = u16::from_le_bytes([self.wf[byte_i], self.wf[byte_i + 1]]);
-        ((w >> shift) & 0x07) as u8
+    fn get_cell(&self, row: usize, bin: usize) -> i32 {
+        self.wf[row * N_BINS + bin] as i32
     }
 
-    /// Unpack 9 consecutive 3-bit cells `[bin..bin+9]` in one 64-bit load + shift (zero inner branches).
+    /// Read 9 consecutive linear-dB cells `[bin..bin+9]`.
     #[inline(always)]
     fn get_9_qdb(&self, row: usize, bin: usize) -> [i32; 9] {
-        let bit_pos = ((row << 8) + bin) * 3;
-        let byte_i = bit_pos >> 3;
-        let shift = bit_pos & 7;
-        let b = &self.wf[byte_i..byte_i + 8];
-        let raw = u64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]) >> shift;
+        let base = row * N_BINS + bin;
+        let s = &self.wf[base..base + 9];
         [
-            Q_DB[(raw & 7) as usize],
-            Q_DB[((raw >> 3) & 7) as usize],
-            Q_DB[((raw >> 6) & 7) as usize],
-            Q_DB[((raw >> 9) & 7) as usize],
-            Q_DB[((raw >> 12) & 7) as usize],
-            Q_DB[((raw >> 15) & 7) as usize],
-            Q_DB[((raw >> 18) & 7) as usize],
-            Q_DB[((raw >> 21) & 7) as usize],
-            Q_DB[((raw >> 24) & 7) as usize],
+            s[0] as i32,
+            s[1] as i32,
+            s[2] as i32,
+            s[3] as i32,
+            s[4] as i32,
+            s[5] as i32,
+            s[6] as i32,
+            s[7] as i32,
+            s[8] as i32,
         ]
     }
 
-    #[inline]
+    #[inline(always)]
     fn set_cell(&mut self, row: usize, bin: usize, val: u8) {
-        let v = (val & 0x07) as u16;
-        let bit_pos = (row * N_BINS + bin) * 3;
-        let byte_i = bit_pos >> 3;
-        let shift = bit_pos & 7;
-        let mask0 = (0x07u16 << shift) & 0xFF;
-        self.wf[byte_i] = (self.wf[byte_i] & !(mask0 as u8)) | (((v << shift) & 0xFF) as u8);
-        if shift > 5 && byte_i + 1 < WF_BYTES {
-            let mask1 = 0x07u16 >> (8 - shift);
-            self.wf[byte_i + 1] = (self.wf[byte_i + 1] & !(mask1 as u8)) | ((v >> (8 - shift)) as u8);
-        }
+        self.wf[row * N_BINS + bin] = val;
     }
 
     /// Push a chunk of `24,000 Hz` signed 16-bit audio samples.
     pub fn push_samples(&mut self, samples: &[i16]) {
         for &s in samples {
             if let Some(y) = self.resamp.push(s) {
-                unsafe { self.pcm_osd.pcm[self.pcm_pos as usize] = y };
+                self.pcm[self.pcm_pos as usize] = y;
                 self.pcm_pos = if self.pcm_pos as usize + 1 == FFT_N {
                     0
                 } else {
@@ -244,23 +210,20 @@ impl Ft8Receiver {
 
     #[inline(never)]
     fn on_half_symbol(&mut self, row: usize) {
-        // 1024-point Sine-windowed (`sin(pi*i/1024)`, ENBW = 1.23 bins, low scalloping loss across all Hz!)
-        // real FFT (`6.25 Hz/bin`) inside `self.scratch.fft_z` (zero stack array!).
-        let z = unsafe { &mut self.scratch.fft_z };
-        let pcm = unsafe { &self.pcm_osd.pcm };
+        // 1024-point Sine-windowed (`sin(pi*i/1024)`, ENBW = 1.23 bins) real FFT (`6.25 Hz/bin`).
         let mut idx = self.pcm_pos as usize;
         for i in 0..FFT_N {
             // sin(pi * i / 1024): trig period is 4096 = 2*pi, so pi * i / 1024 -> index i * 2
             let (_, w) = crate::dsp_math::cos_sin(i * 2);
-            z[i] = ((pcm[idx] as i32 * w.max(0)) >> 15) as i16;
+            self.fft_z[i] = ((self.pcm[idx] as i32 * w.max(0)) >> 15) as i16;
             idx = if idx + 1 == FFT_N { 0 } else { idx + 1 };
         }
-        let shift = cfft(z, FFT_M);
+        let shift = cfft(&mut self.fft_z, FFT_M);
 
         let cur = &mut self.cur;
         let mut out_i = 0usize;
         let mut hist = [0u16; 32];
-        real_power(z, FFT_M, FIRST_BIN, 1, N_BINS, |_, pwr| {
+        real_power(&self.fft_z, FFT_M, FIRST_BIN, 1, N_BINS, |_, pwr| {
             // `log2_q8(pwr) >> 5` gives ~0.376 dB/LSB (8 units = 3.01 dB)
             let lp = (log2_q8(pwr.max(1)) + ((2 * shift as i32 - 14) << 8)) >> 5;
             let v = lp.clamp(0, 255) as u8;
@@ -280,28 +243,12 @@ impl Ft8Receiver {
                 break;
             }
         }
-        // Non-linear weak-signal 3-bit companding: fine ~1.3 dB steps from -1..+6 dB above noise median
-        // for -17..-21 dB weak signals, stretching up to +12 dB so strong signals never clip against noise!
+        // Store full 8-bit unclipped dB-above-median (`0.376 dB/LSB`, `+90 dB` headroom above median)
+        // so +20 dB local signals never clip adjacent sidelobes into a flat mesa!
+        let row_base = row * N_BINS;
         for b in 0..N_BINS {
-            let d = self.cur[b] as i32 - floor;
-            let q: u8 = if d < -2 {
-                0
-            } else if d < 4 {
-                1
-            } else if d < 8 {
-                2
-            } else if d < 12 {
-                3
-            } else if d < 17 {
-                4
-            } else if d < 23 {
-                5
-            } else if d < 31 {
-                6
-            } else {
-                7
-            };
-            self.set_cell(row, b, q);
+            let d = self.cur[b] as i32 - floor + WF_FLOOR;
+            self.wf[row_base + b] = d.clamp(0, 255) as u8;
         }
 
         // Emit a 24-bin panafall column every 3 half-symbols (~240 ms)
@@ -352,20 +299,20 @@ impl Ft8Receiver {
                 let mut cnt_h = 0i32;
 
                 if r >= 2 {
-                    let prev_t = Q_DB[self.get_cell(r - 2, f0 + t) as usize];
+                    let prev_t = self.get_cell(r - 2, f0 + t);
                     bg0 += prev_t * 2;
                     cnt0 += 1;
                     if can_half {
-                        bg_h += prev_t + Q_DB[self.get_cell(r - 2, f0 + t + 1) as usize];
+                        bg_h += prev_t + self.get_cell(r - 2, f0 + t + 1);
                         cnt_h += 1;
                     }
                 }
                 if r + 2 < N_ROWS {
-                    let next_t = Q_DB[self.get_cell(r + 2, f0 + t) as usize];
+                    let next_t = self.get_cell(r + 2, f0 + t);
                     bg0 += next_t * 2;
                     cnt0 += 1;
                     if can_half {
-                        bg_h += next_t + Q_DB[self.get_cell(r + 2, f0 + t + 1) as usize];
+                        bg_h += next_t + self.get_cell(r + 2, f0 + t + 1);
                         cnt_h += 1;
                     }
                 }
@@ -400,6 +347,7 @@ impl Ft8Receiver {
     /// Extract MAD-normalized 174-bit soft LLRs (`positive => bit 0`, `negative => bit 1`) into `self.llr`
     /// for candidate `(start_row, f0)` with optional `+0.5` bin (`+3.125 Hz`) interpolation.
     fn extract_llrs(&mut self, start_row: usize, f0: usize, half_bin: bool) {
+        let mut raw = [0i32; N_BITS];
         let mut sum_abs = 0i32;
         let mut data_sym = 0usize;
 
@@ -410,21 +358,21 @@ impl Ft8Receiver {
             let r = start_row + k * 2;
             let mut s = [0i32; 8];
             for t in 0..8 {
-                let a = Q_DB[self.get_cell(r, f0 + t) as usize];
+                let a = self.get_cell(r, f0 + t);
                 s[t] = if half_bin && f0 + t + 1 < N_BINS {
-                    a + Q_DB[self.get_cell(r, f0 + t + 1) as usize]
+                    a + self.get_cell(r, f0 + t + 1)
                 } else {
                     a * 2
                 };
             }
             // Gray map: 000->0, 001->1, 010->3, 011->2, 100->5, 101->6, 110->4, 111->7
-            let b0 = (s[0].max(s[1]).max(s[3]).max(s[2]) - s[5].max(s[6]).max(s[4]).max(s[7])).clamp(-120, 120);
-            let b1 = (s[0].max(s[1]).max(s[5]).max(s[6]) - s[3].max(s[2]).max(s[4]).max(s[7])).clamp(-120, 120);
-            let b2 = (s[0].max(s[3]).max(s[5]).max(s[4]) - s[1].max(s[2]).max(s[6]).max(s[7])).clamp(-120, 120);
+            let b0 = s[0].max(s[1]).max(s[3]).max(s[2]) - s[5].max(s[6]).max(s[4]).max(s[7]);
+            let b1 = s[0].max(s[1]).max(s[5]).max(s[6]) - s[3].max(s[2]).max(s[4]).max(s[7]);
+            let b2 = s[0].max(s[3]).max(s[5]).max(s[4]) - s[1].max(s[2]).max(s[6]).max(s[7]);
             let base = data_sym * 3;
-            self.llr[base] = b0 as i8;
-            self.llr[base + 1] = b1 as i8;
-            self.llr[base + 2] = b2 as i8;
+            raw[base] = b0;
+            raw[base + 1] = b1;
+            raw[base + 2] = b2;
             sum_abs += b0.abs() + b1.abs() + b2.abs();
             data_sym += 1;
         }
@@ -432,22 +380,49 @@ impl Ft8Receiver {
         // Normalize by mean(|llr|) (immune to single-symbol QRN spikes!) targeting mean(|llr|) ≈ 28
         let den = sum_abs.max(1);
         for i in 0..N_BITS {
-            self.llr[i] = ((self.llr[i] as i32 * (28 * N_BITS as i32)) / den).clamp(-100, 100) as i8;
+            self.llr[i] = ((raw[i] * (28 * N_BITS as i32)) / den).clamp(-100, 100) as i8;
         }
     }
 
+    /// Estimate 2500 Hz reference SNR (dB) directly from the 79 decoded tone bins vs passband noise floor.
+    fn estimate_snr_db(&self, start_row: usize, f0: usize, half_bin: bool, tones: &[u8; N_SYMBOLS]) -> i8 {
+        let mut sum_above = 0i32;
+        for (k, &tone) in tones.iter().enumerate() {
+            let r = start_row + k * 2;
+            let b = f0 + tone as usize;
+            let sig = if half_bin && b + 1 < N_BINS {
+                // Half-bin tone splits energy ~-1.1 dB across two adjacent bins; add +3 units (~1.1 dB)
+                self.get_cell(r, b).max(self.get_cell(r, b + 1)) + 3
+            } else {
+                self.get_cell(r, b)
+            };
+            sum_above += (sig - WF_FLOOR).max(0);
+        }
+        // `sum_above / 79` is mean dB-above-median in `0.376287 dB` units; convert Sine-window
+        // 7.69 Hz ENBW to 2500 Hz reference bandwidth (-25.1 dB) minus median-vs-mean (-1.6 dB) ≈ -26.7 dB.
+        let mean_bin_db = (sum_above as f32 / N_SYMBOLS as f32) * 0.376_287;
+        (mean_bin_db - 26.7).round().clamp(-24.0, 25.0) as i8
+    }
+
     /// Attenuate a decoded signal's 79-symbol tone footprint in `wf` (Successive Interference Cancellation)
-    /// so weaker overlapping/adjacent signals pop cleanly out on Pass 2.
-    fn subtract_signal(&mut self, start_row: usize, f0: usize, half_bin: bool, payload: &[u8; 10]) {
-        let tones = encode_tones(payload);
+    /// so weaker overlapping/adjacent signals pop cleanly out on subsequent passes.
+    fn subtract_signal(&mut self, start_row: usize, f0: usize, half_bin: bool, tones: &[u8; N_SYMBOLS]) {
         for (k, &tone) in tones.iter().enumerate() {
             let r = start_row + k * 2;
             let b = f0 + tone as usize;
             for dr in 0..=1usize {
                 if r + dr < N_ROWS && b < N_BINS {
-                    self.set_cell(r + dr, b, 1);
+                    self.set_cell(r + dr, b, WF_FLOOR as u8);
                     if half_bin && b + 1 < N_BINS {
-                        self.set_cell(r + dr, b + 1, 1);
+                        self.set_cell(r + dr, b + 1, WF_FLOOR as u8);
+                    }
+                    // Also damp immediate ±1 sidelobes of very strong signals so adjacent weak DX pops out
+                    if b > 0 && self.get_cell(r + dr, b - 1) > WF_FLOOR + 8 {
+                        self.set_cell(r + dr, b - 1, (WF_FLOOR + 4) as u8);
+                    }
+                    let right = b + if half_bin { 2 } else { 1 };
+                    if right < N_BINS && self.get_cell(r + dr, right) > WF_FLOOR + 8 {
+                        self.set_cell(r + dr, right, (WF_FLOOR + 4) as u8);
                     }
                 }
             }
@@ -456,7 +431,7 @@ impl Ft8Receiver {
 
     /// Run one Costas + LDPC(BP + OSD-1/2) decode pass, appending unique messages to `out`.
     fn decode_pass(&mut self, max_start: usize, out: &mut [Decoded; MAX_DECODED], n_out: &mut usize, max_cand: usize, osd_limit: usize) -> usize {
-        const CAP_CAND: usize = 12;
+        const CAP_CAND: usize = 48;
         let max_cand = max_cand.min(CAP_CAND);
         let mut best: [(i32, u8, u16, bool); CAP_CAND] = [(i32::MIN, 0, 0, false); CAP_CAND];
         let mut n_best = 0usize;
@@ -497,7 +472,7 @@ impl Ft8Receiver {
         }
 
         let mut added = 0usize;
-        for (cand_i, &(score, start_row, f0, pref_half)) in best.iter().take(n_best).enumerate() {
+        for (cand_i, &(_score, start_row, f0, pref_half)) in best.iter().take(n_best).enumerate() {
             if *n_out >= MAX_DECODED {
                 break;
             }
@@ -510,17 +485,15 @@ impl Ft8Receiver {
             } else {
                 [(f0 as usize, false), (f0 as usize, true), ((f0 as usize).saturating_sub(1), true)]
             };
-            let max_try = if cand_i < 4 { 3 } else { 1 };
+            let max_try = if cand_i < 16 { 3 } else { 1 };
             for &(try_f0, try_half) in &attempts[..max_try] {
                 self.extract_llrs(start_row as usize, try_f0, try_half);
                 let llr = &self.llr;
-                let bp = unsafe { &mut *self.scratch.bp };
-                let r = decode_bp(llr, bp, 18);
+                let r = decode_bp(llr, &mut self.bp, 18);
                 let r = if r.is_some() {
                     r
-                } else if cand_i < osd_limit && bp.best_errs() <= 26 {
-                    let osd = unsafe { &mut *self.pcm_osd.osd };
-                    decode_osd(bp.best_post(), llr, osd)
+                } else if cand_i < osd_limit && self.bp.best_errs() <= 26 {
+                    decode_osd(self.bp.best_post(), llr, &mut self.osd)
                 } else {
                     None
                 };
@@ -538,19 +511,20 @@ impl Ft8Receiver {
                 if out[..*n_out].iter().any(|d| d.payload == payload) {
                     continue;
                 }
+                let tones = encode_tones(&payload);
                 let dt_ds = (((start_row as i32 - 6) * 8) / 10).clamp(-15, 25) as i8;
                 let audio_hz = (((FIRST_BIN + hit_f0) * 25) / 4 + if half_hit { 3 } else { 0 }) as u16;
-                let snr_db = (-24 + (score / 640)).clamp(-24, 15) as i8;
+                let snr_db = self.estimate_snr_db(start_row as usize, hit_f0, half_hit, &tones);
                 out[*n_out] = Decoded { payload, audio_hz, dt_ds, snr_db };
                 *n_out += 1;
                 added += 1;
-                self.subtract_signal(start_row as usize, hit_f0, half_hit, &payload);
+                self.subtract_signal(start_row as usize, hit_f0, half_hit, &tones);
             }
         }
         added
     }
 
-    /// Run end-of-slot 2-pass Costas + LDPC(BP + OSD-1/2) + SIC decoding, writing up to
+    /// Run end-of-slot multi-pass Costas + LDPC(BP + OSD-1/2) + SIC decoding, writing up to
     /// `MAX_DECODED` unique messages into `out` and returning the count.
     #[inline(never)]
     pub fn finish_slot(&mut self, out: &mut [Decoded; MAX_DECODED]) -> usize {
@@ -560,13 +534,14 @@ impl Ft8Receiver {
         }
         let max_start = captured - 157;
         let mut n_out = 0usize;
-        let added1 = self.decode_pass(max_start, out, &mut n_out, 10, 4);
+        let added1 = self.decode_pass(max_start, out, &mut n_out, 40, 16);
         // Pass 2 (SIC): if Pass 1 decoded and subtracted any strong signals, re-scan for hidden weaker ones!
         if added1 > 0 && n_out < MAX_DECODED {
-            let _ = self.decode_pass(max_start, out, &mut n_out, 4, 2);
+            let added2 = self.decode_pass(max_start, out, &mut n_out, 24, 10);
+            if added2 > 0 && n_out < MAX_DECODED {
+                let _ = self.decode_pass(max_start, out, &mut n_out, 12, 6);
+            }
         }
-        // Clear `pcm_osd` back to clean PCM zeros for the next slot's streaming capture.
-        unsafe { self.pcm_osd.pcm.fill(0) };
         n_out
     }
 }

@@ -75,7 +75,10 @@ pub fn load_adif_records(path: &Path, engine: &mut NodeEngine) -> Vec<CompletedQ
 }
 
 pub fn parse_adif_worked(adif: &str, engine: &mut NodeEngine) -> usize {
-    parse_adif_records(adif, engine).len()
+    parse_adif_records(adif, engine)
+        .into_iter()
+        .filter(|q| matches!(q.digital_mode, DigitalMode::Rad950 | DigitalMode::Rad950_60))
+        .count()
 }
 
 pub fn parse_adif_records(adif: &str, engine: &mut NodeEngine) -> Vec<CompletedQso> {
@@ -115,7 +118,9 @@ pub fn parse_adif_records(adif: &str, engine: &mut NodeEngine) -> Vec<CompletedQ
         if name == "EOR" {
             if !call.is_empty() {
                 let m = mode_s.trim().to_ascii_uppercase();
-                if m.is_empty() || m == "RAD950" || m == "RAD950-60" || m == "SOL950" {
+                let is_rad950 = m.is_empty() || m == "RAD950" || m == "RAD950-60" || m == "SOL950";
+                let is_ft8 = m == "FT8";
+                if is_rad950 || is_ft8 {
                     let dial_hz = freq_s
                         .trim()
                         .parse::<f64>()
@@ -131,7 +136,9 @@ pub fn parse_adif_records(adif: &str, engine: &mut NodeEngine) -> Vec<CompletedQ
                     } else {
                         grid.trim().to_ascii_uppercase()
                     };
-                    engine.record_worked(&call, &g_disp, band);
+                    if is_rad950 {
+                        engine.record_worked(&call, &g_disp, band);
+                    }
                     records.push(CompletedQso {
                         utc_sec: parse_adif_utc(&date_s, &time_s),
                         dial_hz,

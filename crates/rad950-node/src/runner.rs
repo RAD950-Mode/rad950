@@ -183,12 +183,22 @@ impl SharedNodeState {
         self.engine.set_mode60(mode == DigitalMode::Rad950_60);
         self.ft8.stop();
         self.wspr.beacon_on = false;
+        self.heard.clear();
+        self.events.clear();
         self.pending_mode_switch = true;
         let target_hz = self.engine.band.dial_hz_for_mode(mode);
         if target_hz != self.engine.dial_hz {
             self.pending_dial_qsy = Some(target_hz);
         }
         self.push_event(format!("Mode -> {}", mode.label()));
+    }
+
+    pub fn clear_heard(&mut self) {
+        self.heard.clear();
+    }
+
+    pub fn clear_events(&mut self) {
+        self.events.clear();
     }
 
     pub fn halt_all_tx(&mut self) {
@@ -202,9 +212,9 @@ impl SharedNodeState {
         self.tx_watchdog_reset_at = std::time::Instant::now();
     }
 
-    /// Remaining seconds before TX Watchdog trips (`None` if watchdog disabled).
+    /// Remaining seconds before TX Watchdog trips (`None` if disabled or in continuous WSPR beacon mode).
     pub fn watchdog_remaining_secs(&self) -> Option<u64> {
-        if self.tx_watchdog_secs == 0 {
+        if self.tx_watchdog_secs == 0 || self.digital_mode == DigitalMode::Wspr {
             return None;
         }
         if !self.tx_enabled {
@@ -287,7 +297,7 @@ impl NodeRunner {
         let (dry_tx, backend_label) = backend_summary(&cfg.backend);
 
         let mut ft8 = Ft8Sequencer::default();
-        ft8.tx_audio_hz = cfg.ft8_tx_hz.clamp(350, 1850);
+        ft8.tx_audio_hz = cfg.ft8_tx_hz.clamp(250, 2550);
         let mut wspr = WsprSequencer::default();
         wspr.duty = cfg.wspr_duty;
         wspr.tx_dbm = cfg.wspr_dbm.min(60);
@@ -479,6 +489,7 @@ impl ActiveBackend {
 
     fn disconnect(&mut self) {
         match self {
+            Self::Audio(a) => a.disconnect(),
             Self::Tci(t) => t.disconnect(),
             Self::Rt950(r) => r.disconnect(),
             _ => {}
@@ -513,9 +524,10 @@ impl ActiveBackend {
         on_chunk: &mut dyn FnMut(&[i16]),
     ) {
         match self {
+            Self::Audio(a) => a.drain_idle(duration, running, on_chunk),
             Self::Tci(t) => t.drain_idle(duration, running, on_chunk),
             Self::Rt950(r) => r.drain_idle(duration, running, on_chunk),
-            Self::Audio(_) | Self::Hackrf(_) => thread::sleep(duration),
+            Self::Hackrf(_) => thread::sleep(duration),
         }
     }
 
@@ -571,8 +583,9 @@ impl ActiveBackend {
         match self {
             Self::Audio(a) => a.transmit_ft8(tones, audio_hz, running),
             Self::Tci(t) => t.transmit_ft8(tones, audio_hz, running),
-            Self::Hackrf(_) | Self::Rt950(_) => {
-                Err("FT8 TX is currently supported on Audio and TCI backends".to_string())
+            Self::Hackrf(h) => h.transmit_ft8(tones, audio_hz, running),
+            Self::Rt950(_) => {
+                Err("FT8 TX is currently supported on Audio, TCI, and HackRF backends".to_string())
             }
         }
     }
@@ -586,8 +599,9 @@ impl ActiveBackend {
         match self {
             Self::Audio(a) => a.transmit_wspr(tones, audio_hz, running),
             Self::Tci(t) => t.transmit_wspr(tones, audio_hz, running),
-            Self::Hackrf(_) | Self::Rt950(_) => {
-                Err("WSPR TX is currently supported on Audio and TCI backends".to_string())
+            Self::Hackrf(h) => h.transmit_wspr(tones, audio_hz, running),
+            Self::Rt950(_) => {
+                Err("WSPR TX is currently supported on Audio, TCI, and HackRF backends".to_string())
             }
         }
     }
@@ -659,10 +673,12 @@ fn worker_loop(
         let target_ms = (now_ms / slot_ms_len + 1) * slot_ms_len;
         let rem_ms = target_ms.saturating_sub(now_ms);
         if rem_ms > 40 && rem_ms < slot_ms_len - 150 {
+            let mode_lbl = digital_mode.label();
+            let mut last_note_sec = (rem_ms + 999) / 1000;
             {
                 let mut st = state.lock().unwrap();
                 st.phase = SlotPhase::Waiting;
-                st.phase_note = format!("Next {}s UTC slot in {:.1}s", slot_ms_len / 1000, rem_ms as f64 / 1000.0);
+                st.phase_note = format!("Waiting for next {mode_lbl} UTC slot ({last_note_sec}s)");
             }
             let st_wait = Arc::clone(&state);
             let mut on_wait_chunk = |chunk: &[i16]| {
@@ -677,7 +693,14 @@ fn worker_loop(
                 if cur_ms >= target_ms {
                     break;
                 }
-                let step = (target_ms - cur_ms).min(120);
+                let rem_now = target_ms - cur_ms;
+                let rem_sec = (rem_now + 999) / 1000;
+                if rem_sec != last_note_sec {
+                    last_note_sec = rem_sec;
+                    state.lock().unwrap().phase_note =
+                        format!("Waiting for next {mode_lbl} UTC slot ({rem_sec}s)");
+                }
+                let step = rem_now.min(120);
                 backend.drain_idle(Duration::from_millis(step), &running, &mut on_wait_chunk);
                 let interrupt = {
                     let st = state.lock().unwrap();
@@ -1126,23 +1149,21 @@ fn worker_loop(
                                 &msg_s,
                             );
                             if let Some(rc) = raw_c {
-                                st.heard.insert(
-                                    0,
-                                    HeardRow {
-                                        utc_hms: hms,
-                                        snr_db: d.snr_db,
-                                        audio_hz: d.audio_hz,
-                                        call: call_s.clone(),
-                                        raw_call: rc,
-                                        grid: grid_s.clone(),
-                                        message: msg_s,
-                                        slot,
-                                        is_rx0_to_me,
-                                        needed,
-                                    },
-                                );
-                                if st.heard.len() > 200 {
-                                    st.heard.truncate(200);
+                                st.heard.push(HeardRow {
+                                    utc_hms: hms,
+                                    snr_db: d.snr_db,
+                                    audio_hz: d.audio_hz,
+                                    call: call_s.clone(),
+                                    raw_call: rc,
+                                    grid: grid_s.clone(),
+                                    message: msg_s,
+                                    slot,
+                                    is_rx0_to_me,
+                                    needed,
+                                });
+                                if st.heard.len() > 250 {
+                                    let drop_n = st.heard.len() - 250;
+                                    st.heard.drain(..drop_n);
                                 }
                                 if st.spot_enabled && rc != my_call && ftype != "EXT" {
                                     spots.push(SpotItem {
@@ -1303,14 +1324,36 @@ fn run_ft8_slot(
         }
         let into = utc_now_ms() % 15_000;
         let mut tx_ok = true;
+        let mut tx_cancelled = false;
         if into < 400 && !sleep_while_tx_allowed(400 - into, running, state) {
             tx_ok = false;
+            tx_cancelled = true;
         }
         if tx_ok {
-            if let Err(e) = backend.transmit_ft8(&tones, tx_hz, running) {
-                state.lock().unwrap().push_event(format!("FT8 TX err: {e}"));
-                tx_ok = false;
+            let tones_copy = tones;
+            match transmit_with_monitor(
+                running,
+                state,
+                false,
+                move |amp| crate::ft8::synth_ft8_f32(&tones_copy, tx_hz as f64, 12_000, amp),
+                |tx_allowed| backend.transmit_ft8(&tones, tx_hz, tx_allowed),
+            ) {
+                Ok(true) => {}
+                Ok(false) => {
+                    tx_ok = false;
+                    tx_cancelled = true;
+                }
+                Err(e) => {
+                    state.lock().unwrap().push_event(format!("FT8 TX err: {e}"));
+                    tx_ok = false;
+                }
             }
+        }
+        if tx_cancelled && running.load(Ordering::Relaxed) {
+            state
+                .lock()
+                .unwrap()
+                .push_event(format!("[{}] FT8 TX cancelled", format_utc_hms(utc_sec)));
         }
         spec.blank_next_rx_rows(5);
         if tx_ok {
@@ -1418,7 +1461,33 @@ fn run_ft8_slot(
                     let needed = if is_to_me {
                         NeededTag::ToMe
                     } else if is_cq {
-                        NeededTag::NewCall
+                        let base_call = de_call.split('/').next().unwrap_or(&de_call).to_ascii_uppercase();
+                        let grid_valid = grid_s.len() == 4 && grid_s != "----";
+                        let ft8_grid_worked = grid_valid
+                            && st.qso_log.iter().any(|q| {
+                                q.digital_mode == DigitalMode::Ft8 && q.grid.eq_ignore_ascii_case(&grid_s)
+                            });
+                        let ft8_band_grid_worked = grid_valid
+                            && st.qso_log.iter().any(|q| {
+                                q.digital_mode == DigitalMode::Ft8
+                                    && q.band == band
+                                    && q.grid.eq_ignore_ascii_case(&grid_s)
+                            });
+                        let ft8_band_call_worked = !base_call.is_empty()
+                            && st.qso_log.iter().any(|q| {
+                                q.digital_mode == DigitalMode::Ft8
+                                    && q.band == band
+                                    && q.peer.split('/').next().unwrap_or(&q.peer).eq_ignore_ascii_case(&base_call)
+                            });
+                        if grid_valid && !ft8_grid_worked {
+                            NeededTag::NewGrid
+                        } else if grid_valid && !ft8_band_grid_worked {
+                            NeededTag::NewBandGrid
+                        } else if !base_call.is_empty() && !ft8_band_call_worked {
+                            NeededTag::NewCall
+                        } else {
+                            NeededTag::Dupe
+                        }
                     } else {
                         NeededTag::Info
                     };
@@ -1426,28 +1495,29 @@ fn run_ft8_slot(
                         .map(|(c, _, _)| c)
                         .unwrap_or(st.engine.my_call);
 
-                    st.heard.insert(
-                        0,
-                        HeardRow {
-                            utc_hms: utc_hms.clone(),
-                            snr_db: d.snr_db,
-                            audio_hz: d.audio_hz,
-                            call: de_call.clone(),
-                            raw_call,
-                            grid: grid_s.clone(),
-                            message: msg_str.clone(),
-                            slot,
-                            is_rx0_to_me: is_to_me,
-                            needed,
-                        },
-                    );
+                    st.heard.push(HeardRow {
+                        utc_hms: utc_hms.clone(),
+                        snr_db: d.snr_db,
+                        audio_hz: d.audio_hz,
+                        call: de_call.clone(),
+                        raw_call,
+                        grid: grid_s.clone(),
+                        message: msg_str.clone(),
+                        slot,
+                        is_rx0_to_me: is_to_me,
+                        needed,
+                    });
                     if st.heard.len() > 250 {
-                        st.heard.truncate(250);
+                        let drop_n = st.heard.len() - 250;
+                        st.heard.drain(..drop_n);
                     }
-                    st.push_event(format!(
-                        "[{utc_hms}] FT8 {:+03}dB {:4}Hz  {}",
-                        d.snr_db, d.audio_hz, msg_str
-                    ));
+                    if is_to_me {
+                        st.reset_watchdog();
+                        st.push_event(format!(
+                            "[{utc_hms}] RX {:+03}dB {:4}Hz  {}",
+                            d.snr_db, d.audio_hz, msg_str
+                        ));
+                    }
                     let _ = append_all_txt(
                         &st.all_txt_path,
                         utc_sec,
@@ -1532,21 +1602,9 @@ fn run_wspr_slot(
     slot: u64,
     utc_sec: u64,
 ) {
+    // TX Watchdog is intentionally disabled in WSPR mode so continuous unattended beaconing works.
     let (tx_plan, tx_hz, dry_tx) = {
         let mut st = state.lock().unwrap();
-        if st.tx_enabled
-            && st.tx_watchdog_secs > 0
-            && st.tx_watchdog_reset_at.elapsed().as_secs() >= st.tx_watchdog_secs
-        {
-            st.tx_enabled = false;
-            st.wspr.beacon_on = false;
-            let mins = st.tx_watchdog_secs / 60;
-            st.push_event(format!(
-                "[{}] TX Watchdog expired ({}m) — WSPR beacon stopped",
-                format_utc_hms(utc_sec),
-                mins
-            ));
-        }
         let my_call = st.engine.my_call_disp.clone();
         let my_grid = st.engine.my_grid_str.clone();
         let plan = if st.tx_enabled {
@@ -1584,14 +1642,36 @@ fn run_wspr_slot(
         // Standard WSPR-2 starts at +1.000 s into the even 2-minute UTC window
         let into = utc_now_ms() % 120_000;
         let mut tx_ok = true;
+        let mut tx_cancelled = false;
         if into < 1_000 && !sleep_while_tx_allowed(1_000 - into, running, state) {
             tx_ok = false;
+            tx_cancelled = true;
         }
         if tx_ok {
-            if let Err(e) = backend.transmit_wspr(&tones, tx_hz, running) {
-                state.lock().unwrap().push_event(format!("WSPR TX err: {e}"));
-                tx_ok = false;
+            let tones_copy = tones;
+            match transmit_with_monitor(
+                running,
+                state,
+                true,
+                move |amp| crate::wspr::synth_wspr_f32(&tones_copy, tx_hz as f64, 12_000, amp),
+                |tx_allowed| backend.transmit_wspr(&tones, tx_hz, tx_allowed),
+            ) {
+                Ok(true) => {}
+                Ok(false) => {
+                    tx_ok = false;
+                    tx_cancelled = true;
+                }
+                Err(e) => {
+                    state.lock().unwrap().push_event(format!("WSPR TX err: {e}"));
+                    tx_ok = false;
+                }
             }
+        }
+        if tx_cancelled && running.load(Ordering::Relaxed) {
+            state
+                .lock()
+                .unwrap()
+                .push_event(format!("[{}] WSPR TX cancelled", format_utc_hms(utc_sec)));
         }
         spec.blank_next_rx_rows(5);
         if tx_ok {
@@ -1669,28 +1749,22 @@ fn run_wspr_slot(
                     .unwrap_or(st.engine.my_call);
                 let audio_hz = (d.audio_dhz + 5) / 10;
 
-                st.heard.insert(
-                    0,
-                    HeardRow {
-                        utc_hms: utc_hms.clone(),
-                        snr_db: d.snr_db,
-                        audio_hz,
-                        call: call.clone(),
-                        raw_call,
-                        grid: grid.clone(),
-                        message: msg_str.clone(),
-                        slot,
-                        is_rx0_to_me: false,
-                        needed: NeededTag::Info,
-                    },
-                );
+                st.heard.push(HeardRow {
+                    utc_hms: utc_hms.clone(),
+                    snr_db: d.snr_db,
+                    audio_hz,
+                    call: call.clone(),
+                    raw_call,
+                    grid: grid.clone(),
+                    message: msg_str.clone(),
+                    slot,
+                    is_rx0_to_me: false,
+                    needed: NeededTag::Info,
+                });
                 if st.heard.len() > 250 {
-                    st.heard.truncate(250);
+                    let drop_n = st.heard.len() - 250;
+                    st.heard.drain(..drop_n);
                 }
-                st.push_event(format!(
-                    "[{utc_hms}] WSPR {:+03}dB {:4}Hz  {}",
-                    d.snr_db, audio_hz, msg_str
-                ));
                 let _ = append_all_txt(
                     &st.all_txt_path,
                     utc_sec,
@@ -1821,7 +1895,30 @@ fn transmit_burst_with_monitor(
     running: &Arc<AtomicBool>,
     state: &Arc<Mutex<SharedNodeState>>,
 ) -> Result<bool, String> {
-    if !running.load(Ordering::Relaxed) || !state.lock().unwrap().tx_enabled {
+    let tones_copy = *tones;
+    transmit_with_monitor(
+        running,
+        state,
+        false,
+        move |amp| synth_4fsk_f32(&tones_copy, audio_hz as f64, 12_000, amp),
+        |tx_allowed| backend.transmit_burst(tones, audio_hz, tx_allowed),
+    )
+}
+
+fn transmit_with_monitor(
+    running: &Arc<AtomicBool>,
+    state: &Arc<Mutex<SharedNodeState>>,
+    require_wspr_beacon: bool,
+    synth_12k: impl FnOnce(f32) -> Vec<f32> + Send + 'static,
+    do_tx: impl FnOnce(&AtomicBool) -> Result<(), String>,
+) -> Result<bool, String> {
+    let is_tx_ok = move |st: &SharedNodeState| -> bool {
+        st.tx_enabled
+            && !st.pending_mode_switch
+            && st.pending_dial_qsy.is_none()
+            && (!require_wspr_beacon || st.wspr.beacon_on)
+    };
+    if !running.load(Ordering::Relaxed) || !is_tx_ok(&state.lock().unwrap()) {
         return Ok(false);
     }
     let active = Arc::new(AtomicBool::new(true));
@@ -1831,11 +1928,9 @@ fn transmit_burst_with_monitor(
     let tx_allowed_bg = Arc::clone(&tx_allowed);
     let running_bg = Arc::clone(running);
     let st_bg = Arc::clone(state);
-    let tones_copy = *tones;
     let mon = thread::spawn(move || {
         // Pick TX monitor display amplitude ~36 dB above the current RX noise floor
-        // so the 4-FSK TX tones sit cleanly around 70–85% of the panafall span
-        // without clipping or sidelobe bloom.
+        // so the TX tones sit cleanly around 70–85% of the panafall span without bloom.
         let rx_floor_db = {
             let st = st_bg.lock().unwrap();
             let mut sorted = st.spectrum_db;
@@ -1845,7 +1940,7 @@ fn transmit_burst_with_monitor(
         let target_peak_db = (rx_floor_db + 36.0).clamp(-75.0, -10.0);
         let mon_amp = 10.0f32.powf(target_peak_db / 20.0).clamp(0.0005, 0.35);
 
-        let tx_f32 = synth_4fsk_f32(&tones_copy, audio_hz as f64, 12_000, mon_amp);
+        let tx_f32 = synth_12k(mon_amp);
         let tx_i16: Vec<i16> = tx_f32
             .into_iter()
             .map(|x| (x * 32767.0).clamp(-32767.0, 32767.0) as i16)
@@ -1857,7 +1952,7 @@ fn transmit_burst_with_monitor(
             if !active_bg.load(Ordering::Relaxed) {
                 break;
             }
-            if !running_bg.load(Ordering::Relaxed) || !st_bg.lock().unwrap().tx_enabled {
+            if !running_bg.load(Ordering::Relaxed) || !is_tx_ok(&st_bg.lock().unwrap()) {
                 tx_allowed_bg.store(false, Ordering::Relaxed);
                 break;
             }
@@ -1868,7 +1963,7 @@ fn transmit_burst_with_monitor(
             });
             let next_t = t0 + hop_dur * (idx as u32 + 1);
             while active_bg.load(Ordering::Relaxed) {
-                if !running_bg.load(Ordering::Relaxed) || !st_bg.lock().unwrap().tx_enabled {
+                if !running_bg.load(Ordering::Relaxed) || !is_tx_ok(&st_bg.lock().unwrap()) {
                     tx_allowed_bg.store(false, Ordering::Relaxed);
                     return;
                 }
@@ -1879,9 +1974,9 @@ fn transmit_burst_with_monitor(
                 thread::sleep((next_t - now).min(Duration::from_millis(20)));
             }
         }
-        // Keep watching Disable TX until backend.transmit_burst returns (e.g. TX tail)
+        // Keep watching Disable TX / HALT TX / Mode switch until backend transmit returns
         while active_bg.load(Ordering::Relaxed) {
-            if !running_bg.load(Ordering::Relaxed) || !st_bg.lock().unwrap().tx_enabled {
+            if !running_bg.load(Ordering::Relaxed) || !is_tx_ok(&st_bg.lock().unwrap()) {
                 tx_allowed_bg.store(false, Ordering::Relaxed);
                 return;
             }
@@ -1889,7 +1984,7 @@ fn transmit_burst_with_monitor(
         }
     });
 
-    let res = backend.transmit_burst(tones, audio_hz, &tx_allowed);
+    let res = do_tx(&tx_allowed);
     active.store(false, Ordering::Relaxed);
     let _ = mon.join();
     res?;
@@ -2233,5 +2328,95 @@ mod tests {
         assert_eq!(total, 2);
         assert_eq!(out[0], first, "default-pass metadata must win duplicates");
         assert_eq!(out[1], added_by_percentile);
+    }
+
+    #[test]
+    fn mode_switch_clears_panes_and_wspr_disables_watchdog() {
+        let mut saved = crate::config::SavedConfig::default();
+        saved.call = "NQ6N".to_string();
+        saved.grid = "CM87".to_string();
+        saved.tx_watchdog_mins = 6;
+        saved.digital_mode = "ft8".to_string();
+        let cfg = saved.to_node_config().unwrap();
+        let (call, suf, call_disp) = parse_call_and_suffix(&cfg.call).unwrap();
+        let (grid4, grid_str) = parse_grid(&cfg.grid).unwrap();
+        let engine = NodeEngine::new(call, suf, call_disp, grid4, grid_str, cfg.dial_hz);
+        let mut st = SharedNodeState {
+            engine,
+            digital_mode: DigitalMode::Ft8,
+            ft8: Ft8Sequencer::default(),
+            wspr: WsprSequencer::default(),
+            tx_enabled: true,
+            dry_tx: true,
+            backend_label: "Audio".to_string(),
+            cat_status: "Off".to_string(),
+            phase: SlotPhase::Waiting,
+            phase_note: String::new(),
+            last_tx_summary: String::new(),
+            peak_pct: 0.0,
+            slots_rx: 0,
+            slots_tx: 0,
+            frames_rx: 0,
+            spots_sent: 0,
+            spots_err: 0,
+            spot_enabled: false,
+            spot_url: String::new(),
+            spot_key: String::new(),
+            auto_upload_qso: false,
+            alert_tones: false,
+            tx_watchdog_secs: 360,
+            tx_watchdog_reset_at: std::time::Instant::now(),
+            cw_id: false,
+            last_cw_id_utc: 0,
+            update_available: None,
+            all_txt_path: std::path::PathBuf::from("/tmp/rad950_test_all.txt"),
+            log_path: std::path::PathBuf::from("/tmp/rad950_test.adi"),
+            log_sync_status: String::new(),
+            qso_log: Vec::new(),
+            heard: Vec::new(),
+            events: VecDeque::new(),
+            spectrum_db: [-110.0; WF_BINS],
+            peak_hold_db: [-110.0; WF_BINS],
+            waterfall: VecDeque::new(),
+            wf_seq: 0,
+            pending_dial_qsy: None,
+            pending_backend_reload: None,
+            pending_mode_switch: false,
+            web_remote_enabled: false,
+            web_remote_station_id: String::new(),
+            web_remote_station_name: String::new(),
+            web_remote_allow_tx: false,
+            web_remote_connected: false,
+            web_remote_status: String::new(),
+        };
+        st.heard.push(HeardRow {
+            utc_hms: "12:00:00".to_string(),
+            snr_db: -5,
+            audio_hz: 1200,
+            call: "K2LAB".to_string(),
+            raw_call: st.engine.my_call,
+            grid: "EN61".to_string(),
+            message: "CQ K2LAB EN61".to_string(),
+            slot: 1,
+            is_rx0_to_me: false,
+            needed: NeededTag::NewCall,
+        });
+        st.push_event("Old FT8 event".to_string());
+
+        // Watchdog active in FT8
+        assert!(st.watchdog_remaining_secs().is_some());
+
+        // Switching to WSPR clears both panes, disables watchdog, and queues QSY
+        st.set_digital_mode(DigitalMode::Wspr);
+        assert!(st.heard.is_empty(), "Band Activity must clear on mode switch");
+        assert_eq!(st.events.len(), 1, "My Activity must clear and keep only the mode switch line");
+        assert!(st.events[0].contains("Mode -> WSPR"));
+        assert!(st.watchdog_remaining_secs().is_none(), "Watchdog must be disabled in WSPR mode");
+        assert!(st.pending_mode_switch);
+        assert!(st.pending_dial_qsy.is_some());
+
+        // Manual clear helpers work
+        st.clear_events();
+        assert!(st.events.is_empty());
     }
 }

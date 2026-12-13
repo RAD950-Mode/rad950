@@ -199,7 +199,11 @@ impl Ft8Sequencer {
         if !to_s.eq_ignore_ascii_case(my_base) || de_s.eq_ignore_ascii_case(my_base) {
             return None;
         }
-        // If we're idle or CQing and someone calls us, engage!
+        // If we're idle or CQing and someone calls us, engage — except ignore late RR73/RRR/73 when already Idle
+        // so repeated sign-offs never double-log a completed QSO!
+        if self.stage == Ft8Stage::Idle && matches!(ex_s, "RR73" | "RRR" | "73") {
+            return None;
+        }
         if self.stage == Ft8Stage::Cq || (self.stage == Ft8Stage::Idle && !de_s.is_empty()) {
             self.peer_call = de_s.to_string();
             self.tx_parity = (rx_slot_parity ^ 1) & 1;
@@ -293,8 +297,8 @@ impl Ft8Sequencer {
         };
         self.last_tx_text = text.clone();
         self.tries = self.tries.saturating_add(1);
-        if matches!(self.stage, Ft8Stage::Rr73 | Ft8Stage::Send73) || self.tries >= 8 {
-            if !matches!(self.stage, Ft8Stage::Cq | Ft8Stage::FreeText) {
+        if matches!(self.stage, Ft8Stage::Rr73 | Ft8Stage::Send73 | Ft8Stage::FreeText) || self.tries >= 8 {
+            if self.stage != Ft8Stage::Cq {
                 self.stage = Ft8Stage::Idle;
             }
         }
@@ -338,5 +342,77 @@ mod tests {
         let mut tb = [0u8; 32];
         let len = m.format(&mut tb);
         assert_eq!(std::str::from_utf8(&tb[..len]).unwrap(), "CQ N6RO CM87");
+    }
+
+    #[test]
+    fn ft8_golden_symbols_and_sequencer_edge_cases() {
+        // Golden WSJT-X 2.7.0 channel symbols for "CQ K2LAB EN61"
+        let p = pack_standard(b"CQ", b"K2LAB", b"EN61").unwrap();
+        let tones = encode_tones(&p);
+        let exp = b"3140652000000001005705611705125324313140652077716107411077563605151172163140652";
+        for (i, &ch) in exp.iter().enumerate() {
+            assert_eq!(tones[i], ch - b'0', "FT8 symbol mismatch at {i}");
+        }
+
+        // FreeText transmits once and returns to Idle
+        let mut seq = Ft8Sequencer::default();
+        seq.start_free_text("HELLO WORLD", 0);
+        assert!(seq.plan_tx(0, "NQ6N", "CM87").is_some());
+        assert_eq!(seq.stage, Ft8Stage::Idle);
+        assert!(seq.plan_tx(0, "NQ6N", "CM87").is_none());
+
+        // Late RR73 while already Idle must NOT double-log a QSO
+        let rr73 = unpack(&pack_standard(b"NQ6N", b"K2LAB", b"RR73").unwrap());
+        assert!(seq.on_rx(&rr73, -5, 1, "NQ6N").is_none());
+        assert_eq!(seq.stage, Ft8Stage::Idle);
+    }
+
+    #[test]
+    fn desktop_ft8_strong_high_freq_and_wide_dt_multi_signal() {
+        // Verify full desktop FT8 passband (200..3000 Hz), unclipped strong (+15 dB) signals,
+        // wide DT (+1.0 s), and simultaneous multi-signal SIC decoding.
+        let p_strong = pack_standard(b"CQ", b"K2LAB", b"EN61").unwrap();
+        let p_high = pack_standard(b"CQ", b"W1AW", b"FN31").unwrap();
+        let tx_strong = synth_ft8_f32(&encode_tones(&p_strong), 1400.0, 24_000, 1.0);
+        let tx_high = synth_ft8_f32(&encode_tones(&p_high), 2450.0, 24_000, 0.25);
+
+        let mut buf = vec![0i16; 15 * 24_000];
+        let mut rng: u64 = 0xCAFE_BABE_1234_5678;
+        for s in buf.iter_mut() {
+            rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            let u1 = ((rng >> 33) as i32 - (1 << 30)) as f32 / (1u32 << 30) as f32;
+            rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            let u2 = ((rng >> 33) as i32 - (1 << 30)) as f32 / (1u32 << 30) as f32;
+            *s = ((u1 + u2) * 800.0) as i16; // low noise floor -> strong signal is +15 dB+
+        }
+        // Strong signal at 1400 Hz, DT=+0.2 s (0.7 s from slot start)
+        let lead1 = (0.7 * 24_000.0) as usize;
+        for (i, &x) in tx_strong.iter().enumerate() {
+            if lead1 + i < buf.len() {
+                buf[lead1 + i] = buf[lead1 + i].saturating_add((x * 16_000.0) as i16);
+            }
+        }
+        // Weaker high-band signal at 2450 Hz (> 1900 Hz!), DT=+1.0 s (1.5 s from slot start)
+        let lead2 = (1.5 * 24_000.0) as usize;
+        for (i, &x) in tx_high.iter().enumerate() {
+            if lead2 + i < buf.len() {
+                buf[lead2 + i] = buf[lead2 + i].saturating_add((x * 4_000.0) as i16);
+            }
+        }
+        let mut rx = Box::new(Ft8Receiver::new());
+        rx.push_samples(&buf);
+        let mut out = [Decoded::EMPTY; MAX_DECODED];
+        let n = rx.finish_slot(&mut out);
+        let texts: Vec<String> = out[..n]
+            .iter()
+            .map(|d| {
+                let m = unpack(&d.payload);
+                let mut tb = [0u8; 32];
+                let len = m.format(&mut tb);
+                std::str::from_utf8(&tb[..len]).unwrap().to_string()
+            })
+            .collect();
+        assert!(texts.iter().any(|t| t == "CQ K2LAB EN61"), "missed strong 1400 Hz FT8: {texts:?}");
+        assert!(texts.iter().any(|t| t == "CQ W1AW FN31"), "missed high-band 2450 Hz DT=+1.0s FT8: {texts:?}");
     }
 }

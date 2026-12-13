@@ -351,14 +351,38 @@ impl WaterfallWidget {
             painter.rect_filled(wf_rect, 0.0, egui::Color32::from_rgb(8, 12, 24));
         }
 
-        // Subtle TX subchannel guide lines over waterfall
-        let tx_hz = SUBCHANNELS_HZ[st.engine.preferred_subch] as f32;
-        for dx in [-32.0f32, 32.0f32] {
-            let x = hz_to_x(tx_hz + dx);
-            painter.line_segment(
-                [egui::pos2(x, wf_rect.top()), egui::pos2(x, wf_rect.bottom())],
-                egui::Stroke::new(1.0, egui::Color32::from_rgba_unmultiplied(255, 85, 85, 110)),
-            );
+        // Subtle TX guide lines over waterfall (mode-aware: RAD950 subch, FT8 50 Hz, WSPR 6 Hz)
+        match st.digital_mode {
+            rad950_node::engine::DigitalMode::Ft8 => {
+                let tx_hz = st.ft8.tx_audio_hz as f32;
+                for dx in [0.0f32, 50.0f32] {
+                    let x = hz_to_x(tx_hz + dx);
+                    painter.line_segment(
+                        [egui::pos2(x, wf_rect.top()), egui::pos2(x, wf_rect.bottom())],
+                        egui::Stroke::new(1.2, egui::Color32::from_rgba_unmultiplied(255, 85, 85, 140)),
+                    );
+                }
+            }
+            rad950_node::engine::DigitalMode::Wspr => {
+                let tx_hz = st.wspr.tx_audio_hz as f32;
+                for dx in [-4.0f32, 4.0f32] {
+                    let x = hz_to_x(tx_hz + dx);
+                    painter.line_segment(
+                        [egui::pos2(x, wf_rect.top()), egui::pos2(x, wf_rect.bottom())],
+                        egui::Stroke::new(1.2, egui::Color32::from_rgba_unmultiplied(255, 85, 85, 140)),
+                    );
+                }
+            }
+            _ => {
+                let tx_hz = SUBCHANNELS_HZ[st.engine.preferred_subch] as f32;
+                for dx in [-32.0f32, 32.0f32] {
+                    let x = hz_to_x(tx_hz + dx);
+                    painter.line_segment(
+                        [egui::pos2(x, wf_rect.top()), egui::pos2(x, wf_rect.bottom())],
+                        egui::Stroke::new(1.0, egui::Color32::from_rgba_unmultiplied(255, 85, 85, 110)),
+                    );
+                }
+            }
         }
 
         // Outer border
@@ -389,7 +413,15 @@ impl WaterfallWidget {
                     egui::Stroke::new(1.0, egui::Color32::from_rgba_unmultiplied(255, 255, 255, 110)),
                 );
 
-                let tip = format!("{hz:.0} Hz | {rf_mhz:.6} MHz | {db:.1} dBFS | Subch {nearest_sub}");
+                let tip = match st.digital_mode {
+                    rad950_node::engine::DigitalMode::Ft8 => {
+                        format!("{hz:.0} Hz | {rf_mhz:.6} MHz | {db:.1} dBFS | Click: FT8 TX Hz")
+                    }
+                    rad950_node::engine::DigitalMode::Wspr => {
+                        format!("{hz:.0} Hz | {rf_mhz:.6} MHz | {db:.1} dBFS | Click: WSPR TX Hz")
+                    }
+                    _ => format!("{hz:.0} Hz | {rf_mhz:.6} MHz | {db:.1} dBFS | Subch {nearest_sub}"),
+                };
                 let tip_pos = if pos.x > full_rect.center().x {
                     egui::pos2(pos.x - 8.0, spec_rect.top() + 4.0)
                 } else {
@@ -410,18 +442,28 @@ impl WaterfallWidget {
             }
         }
 
-        // 5. Click to snap TX subchannel
+        // 5. Click to set TX frequency (mode-aware)
         if resp.clicked() {
             if let Some(pos) = resp.interact_pointer_pos() {
                 let frac = ((pos.x - full_rect.left()) / full_rect.width()).clamp(0.0, 1.0);
                 let hz = WF_MIN_HZ + frac * hz_span;
-                let best = SUBCHANNELS_HZ
-                    .iter()
-                    .enumerate()
-                    .min_by_key(|(_, &shz)| (shz as i32 - hz.round() as i32).abs())
-                    .map(|(i, _)| i)
-                    .unwrap_or(4);
-                st.engine.preferred_subch = best;
+                match st.digital_mode {
+                    rad950_node::engine::DigitalMode::Ft8 => {
+                        st.ft8.tx_audio_hz = hz.round().clamp(250.0, 2550.0) as u16;
+                    }
+                    rad950_node::engine::DigitalMode::Wspr => {
+                        st.wspr.tx_audio_hz = hz.round().clamp(1400.0, 1600.0) as u16;
+                    }
+                    _ => {
+                        let best = SUBCHANNELS_HZ
+                            .iter()
+                            .enumerate()
+                            .min_by_key(|(_, &shz)| (shz as i32 - hz.round() as i32).abs())
+                            .map(|(i, _)| i)
+                            .unwrap_or(4);
+                        st.engine.preferred_subch = best;
+                    }
+                }
             }
         }
     }

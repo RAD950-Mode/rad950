@@ -86,15 +86,134 @@ pub fn synth_4fsk_f32(tones: &[u8; N_SYMBOLS], audio_hz: f64, sample_rate: u32, 
     out
 }
 
+struct AudioRxTap {
+    _stream: cpal::Stream,
+    buf: Arc<Mutex<VecDeque<f32>>>,
+    host_rate: u32,
+}
+
 pub struct AudioBackend {
     cfg: AudioConfig,
     hamlib: HamlibClient,
+    rx_tap: Option<AudioRxTap>,
 }
 
 impl AudioBackend {
     pub fn new(cfg: AudioConfig) -> Self {
         let hamlib = HamlibClient::new(cfg.hamlib.clone());
-        Self { cfg, hamlib }
+        Self { cfg, hamlib, rx_tap: None }
+    }
+
+    pub fn disconnect(&mut self) {
+        self.rx_tap = None;
+    }
+
+    fn ensure_rx_tap(&mut self) -> Result<&AudioRxTap, String> {
+        if self.rx_tap.is_none() {
+            let dev = self.find_input_device()?;
+            let def_cfg = dev
+                .default_input_config()
+                .map_err(|e| format!("audio input config error: {e}"))?;
+            let host_rate = def_cfg.sample_rate().0;
+            let channels = def_cfg.channels() as usize;
+            let max_ring = (host_rate as usize).saturating_mul(6).max(48_000);
+            let buf = Arc::new(Mutex::new(VecDeque::<f32>::with_capacity(host_rate as usize)));
+            let buf_cb = Arc::clone(&buf);
+
+            let stream = match def_cfg.sample_format() {
+                cpal::SampleFormat::F32 => dev.build_input_stream(
+                    &def_cfg.into(),
+                    move |data: &[f32], _| {
+                        let mut b = buf_cb.lock().unwrap();
+                        for frame in data.chunks_exact(channels) {
+                            b.push_back(frame[0]);
+                        }
+                        if b.len() > max_ring {
+                            let drop_n = b.len() - max_ring;
+                            b.drain(..drop_n);
+                        }
+                    },
+                    |_| {},
+                    None,
+                ),
+                cpal::SampleFormat::I16 => dev.build_input_stream(
+                    &def_cfg.into(),
+                    move |data: &[i16], _| {
+                        let mut b = buf_cb.lock().unwrap();
+                        for frame in data.chunks_exact(channels) {
+                            b.push_back(frame[0] as f32 / 32768.0);
+                        }
+                        if b.len() > max_ring {
+                            let drop_n = b.len() - max_ring;
+                            b.drain(..drop_n);
+                        }
+                    },
+                    |_| {},
+                    None,
+                ),
+                cpal::SampleFormat::U16 => dev.build_input_stream(
+                    &def_cfg.into(),
+                    move |data: &[u16], _| {
+                        let mut b = buf_cb.lock().unwrap();
+                        for frame in data.chunks_exact(channels) {
+                            b.push_back((frame[0] as f32 - 32768.0) / 32768.0);
+                        }
+                        if b.len() > max_ring {
+                            let drop_n = b.len() - max_ring;
+                            b.drain(..drop_n);
+                        }
+                    },
+                    |_| {},
+                    None,
+                ),
+                other => return Err(format!("unsupported audio input sample format {other:?}")),
+            }
+            .map_err(|e| format!("failed to open audio input stream: {e}"))?;
+
+            stream.play().map_err(|e| format!("audio input play failed: {e}"))?;
+            self.rx_tap = Some(AudioRxTap {
+                _stream: stream,
+                buf,
+                host_rate,
+            });
+        }
+        Ok(self.rx_tap.as_ref().unwrap())
+    }
+
+    /// Continuously stream live RX audio to the waterfall while waiting between slots (e.g. 2-min WSPR alignment).
+    pub fn drain_idle(
+        &mut self,
+        duration: Duration,
+        running: &AtomicBool,
+        on_chunk: &mut dyn FnMut(&[i16]),
+    ) {
+        let Ok(tap) = self.ensure_rx_tap() else {
+            std::thread::sleep(duration);
+            return;
+        };
+        let host_rate = tap.host_rate;
+        let buf = Arc::clone(&tap.buf);
+        let min_host_chunk = ((host_rate as usize) / 25).max(256); // ~40 ms chunks
+        let deadline = Instant::now() + duration;
+        while running.load(Ordering::Relaxed) && Instant::now() < deadline {
+            let chunk: Vec<f32> = {
+                let mut b = buf.lock().unwrap();
+                if b.len() >= min_host_chunk {
+                    b.drain(..).collect()
+                } else {
+                    Vec::new()
+                }
+            };
+            if !chunk.is_empty() {
+                let chunk_12k = resample_to_12k(&chunk, host_rate);
+                if !chunk_12k.is_empty() {
+                    on_chunk(&chunk_12k);
+                }
+            } else {
+                let rem = deadline.saturating_duration_since(Instant::now());
+                std::thread::sleep(rem.min(Duration::from_millis(15)));
+            }
+        }
     }
 
     pub fn start_cat(&mut self, dial_hz: u64) -> Result<(), String> {
@@ -160,93 +279,57 @@ impl AudioBackend {
         running: &AtomicBool,
         on_chunk: &mut dyn FnMut(&[i16]),
     ) -> Result<(Vec<i16>, f32), String> {
-        let dev = self.find_input_device()?;
-        let def_cfg = dev
-            .default_input_config()
-            .map_err(|e| format!("audio input config error: {e}"))?;
-        let host_rate = def_cfg.sample_rate().0;
-        let channels = def_cfg.channels() as usize;
+        let (host_rate, buf) = {
+            let tap = self.ensure_rx_tap()?;
+            (tap.host_rate, Arc::clone(&tap.buf))
+        };
+        // Keep at most 40 ms of pre-slot audio so each slot starts aligned without losing stream continuity.
+        {
+            let mut b = buf.lock().unwrap();
+            let keep = ((host_rate as usize) / 25).min(b.len());
+            if b.len() > keep {
+                let drop_n = b.len() - keep;
+                b.drain(..drop_n);
+            }
+        }
+
         let need_host = ((host_rate as f64) * duration_sec).round() as usize;
-        let buf = Arc::new(Mutex::new(Vec::<f32>::with_capacity(need_host + 4096)));
-        let buf_cb = Arc::clone(&buf);
-
-        let stream = match def_cfg.sample_format() {
-            cpal::SampleFormat::F32 => dev.build_input_stream(
-                &def_cfg.into(),
-                move |data: &[f32], _| {
-                    let mut b = buf_cb.lock().unwrap();
-                    for frame in data.chunks_exact(channels) {
-                        b.push(frame[0]);
-                    }
-                },
-                |_| {},
-                None,
-            ),
-            cpal::SampleFormat::I16 => dev.build_input_stream(
-                &def_cfg.into(),
-                move |data: &[i16], _| {
-                    let mut b = buf_cb.lock().unwrap();
-                    for frame in data.chunks_exact(channels) {
-                        b.push(frame[0] as f32 / 32768.0);
-                    }
-                },
-                |_| {},
-                None,
-            ),
-            cpal::SampleFormat::U16 => dev.build_input_stream(
-                &def_cfg.into(),
-                move |data: &[u16], _| {
-                    let mut b = buf_cb.lock().unwrap();
-                    for frame in data.chunks_exact(channels) {
-                        b.push((frame[0] as f32 - 32768.0) / 32768.0);
-                    }
-                },
-                |_| {},
-                None,
-            ),
-            other => return Err(format!("unsupported audio input sample format {other:?}")),
-        }
-        .map_err(|e| format!("failed to open audio input stream: {e}"))?;
-
-        stream.play().map_err(|e| format!("audio input play failed: {e}"))?;
-
+        let mut samples = Vec::<f32>::with_capacity(need_host + 4096);
         let min_host_chunk = ((host_rate as usize) / 20).max(256); // ~50 ms chunks
-        let mut streamed_host = 0usize;
+        let mut pending = Vec::<f32>::with_capacity(min_host_chunk * 2);
         let deadline = Instant::now() + Duration::from_secs_f64(duration_sec + 1.0);
-        while running.load(Ordering::Relaxed) && Instant::now() < deadline {
-            let chunk_opt = {
-                let b = buf.lock().unwrap();
-                let len = b.len();
-                if len >= need_host {
-                    let tail = if len > streamed_host {
-                        Some(b[streamed_host..].to_vec())
-                    } else {
-                        None
-                    };
-                    streamed_host = len;
-                    (true, tail)
-                } else if len >= streamed_host + min_host_chunk {
-                    let slice = b[streamed_host..len].to_vec();
-                    streamed_host = len;
-                    (false, Some(slice))
-                } else {
-                    (false, None)
-                }
-            };
-            if let Some(raw_chunk) = chunk_opt.1 {
-                let chunk_12k = resample_to_12k(&raw_chunk, host_rate);
-                if !chunk_12k.is_empty() {
-                    on_chunk(&chunk_12k);
+        while running.load(Ordering::Relaxed) && Instant::now() < deadline && samples.len() < need_host {
+            {
+                let mut b = buf.lock().unwrap();
+                if !b.is_empty() {
+                    let take = (need_host - samples.len()).min(b.len());
+                    for _ in 0..take {
+                        if let Some(s) = b.pop_front() {
+                            samples.push(s);
+                            pending.push(s);
+                        }
+                    }
                 }
             }
-            if chunk_opt.0 {
-                break;
+            if pending.len() >= min_host_chunk || samples.len() >= need_host {
+                if !pending.is_empty() {
+                    let chunk_12k = resample_to_12k(&pending, host_rate);
+                    pending.clear();
+                    if !chunk_12k.is_empty() {
+                        on_chunk(&chunk_12k);
+                    }
+                }
+            } else {
+                std::thread::sleep(Duration::from_millis(15));
             }
-            std::thread::sleep(Duration::from_millis(20));
         }
-        drop(stream);
+        if !pending.is_empty() {
+            let chunk_12k = resample_to_12k(&pending, host_rate);
+            if !chunk_12k.is_empty() {
+                on_chunk(&chunk_12k);
+            }
+        }
 
-        let samples = buf.lock().unwrap();
         let mut peak = 0.0f32;
         for &x in samples.iter() {
             let a = x.abs();
@@ -398,6 +481,10 @@ impl AudioBackend {
         }
         drop(stream);
         let _ = self.hamlib.set_ptt(false);
+        // Flush any sidetone captured during TX so the next RX slot starts clean.
+        if let Some(ref tap) = self.rx_tap {
+            tap.buf.lock().unwrap().clear();
+        }
         play_res
     }
 }

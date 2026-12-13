@@ -293,7 +293,7 @@ impl SavedConfig {
             subch: self.subch,
             mode60: digital_mode == DigitalMode::Rad950_60,
             digital_mode,
-            ft8_tx_hz: self.ft8_tx_hz.clamp(350, 1850),
+            ft8_tx_hz: self.ft8_tx_hz.clamp(250, 2550),
             wspr_duty: crate::wspr::WsprDuty::parse(&self.wspr_duty)
                 .unwrap_or(crate::wspr::WsprDuty::Pct33),
             wspr_dbm: self.wspr_dbm.min(60),

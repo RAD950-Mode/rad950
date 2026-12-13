@@ -111,6 +111,9 @@ fn tui_loop(
                     .iter()
                     .rev()
                     .take(30)
+                    .collect::<Vec<_>>()
+                    .into_iter()
+                    .rev()
                     .map(|e| ListItem::new(e.as_str()))
                     .collect();
                 let ev_list = List::new(ev_items)
@@ -148,18 +151,26 @@ fn tui_loop(
                     }
                     KeyCode::Enter => {
                         let mut st = state.lock().unwrap();
-                        if let Some(h) = st.heard.get(sel).cloned() {
-                            if st.digital_mode == rad950_node::engine::DigitalMode::Ft8 {
-                                st.ft8.pounce(&h.call, &h.grid, h.snr_db, (h.slot & 1) as u8);
-                                st.tx_enabled = true;
-                                st.reset_watchdog();
-                                st.push_event(format!("FT8 Calling -> {}", h.call));
-                            } else if st.engine.pounce_peer(h.raw_call, h.grid, h.snr_db, h.slot, h.is_rx0_to_me) {
-                                st.tx_enabled = true;
-                                st.reset_watchdog();
-                                st.push_event(format!("Pounce queued -> {}", h.call));
+                        if st.digital_mode != rad950_node::engine::DigitalMode::Wspr {
+                            if let Some(h) = st.heard.get(sel).cloned() {
+                                if st.digital_mode == rad950_node::engine::DigitalMode::Ft8 {
+                                    st.ft8.pounce(&h.call, &h.grid, h.snr_db, (h.slot & 1) as u8);
+                                    st.tx_enabled = true;
+                                    st.reset_watchdog();
+                                    st.push_event(format!("FT8 Calling -> {}", h.call));
+                                } else if st.engine.pounce_peer(h.raw_call, h.grid, h.snr_db, h.slot, h.is_rx0_to_me) {
+                                    st.tx_enabled = true;
+                                    st.reset_watchdog();
+                                    st.push_event(format!("Pounce queued -> {}", h.call));
+                                }
                             }
                         }
+                    }
+                    KeyCode::Char('c') => {
+                        let mut st = state.lock().unwrap();
+                        st.clear_heard();
+                        st.clear_events();
+                        sel = 0;
                     }
                     KeyCode::Char('t') => {
                         let mut st = state.lock().unwrap();

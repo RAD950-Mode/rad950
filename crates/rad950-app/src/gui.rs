@@ -922,7 +922,7 @@ impl eframe::App for Rad950Gui {
                         ui.label("TX Hz:");
                         let mut hz = st.ft8.tx_audio_hz;
                         if ui
-                            .add(egui::DragValue::new(&mut hz).range(350..=1850).speed(5).suffix(" Hz"))
+                            .add(egui::DragValue::new(&mut hz).range(250..=2550).speed(5).suffix(" Hz"))
                             .changed()
                         {
                             st.ft8.tx_audio_hz = hz;
@@ -987,7 +987,8 @@ impl eframe::App for Rad950Gui {
                             });
                         st.wspr.duty = d_sel;
 
-                        ui.label("Power:");
+                        ui.label("Report:")
+                            .on_hover_text("Reported TX power (dBm) encoded inside the WSPR packet ONLY.\nDoes NOT change your radio's RF power — set output power on your transceiver!");
                         let mut dbm = st.wspr.tx_dbm;
                         egui::ComboBox::from_id_salt("wspr_dbm_cb")
                             .width(76.0)
@@ -996,8 +997,15 @@ impl eframe::App for Rad950Gui {
                                 for &p in &[10u8, 20, 23, 27, 30, 33, 37, 40] {
                                     ui.selectable_value(&mut dbm, p, format!("{p} dBm"));
                                 }
-                            });
+                            })
+                            .response
+                            .on_hover_text("Reported power encoded in WSPR message only (set RF power on your radio!)");
                         st.wspr.tx_dbm = dbm;
+                        ui.label(
+                            egui::RichText::new("(set RF on rig)")
+                                .small()
+                                .color(egui::Color32::from_rgb(165, 175, 195)),
+                        );
 
                         ui.label("TX Hz:");
                         let mut whz = st.wspr.tx_audio_hz;
@@ -1226,25 +1234,39 @@ impl eframe::App for Rad950Gui {
                             });
                     }
 
-                    // 5. Right-aligned TX Watchdog (`WD:6m`) + Slot Interval Progress Bar
+                    // 5. Right-aligned TX Watchdog (`WD:6m` / `WD:Beacon`) + Slot Interval Progress Bar
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        let (wd_txt, wd_col) = match st.watchdog_remaining_secs() {
-                            None => ("WD:Off".to_string(), egui::Color32::from_rgb(135, 145, 160)),
-                            Some(rem) if rem < 60 && st.tx_enabled => (
-                                format!("WD:{rem}s"),
-                                egui::Color32::from_rgb(255, 185, 65),
-                            ),
-                            Some(rem) => (
-                                format!("WD:{}m", (rem + 59) / 60),
-                                egui::Color32::from_rgb(195, 210, 230),
-                            ),
+                        let (wd_txt, wd_col, wd_tip) = if st.digital_mode == DigitalMode::Wspr {
+                            (
+                                "WD:Beacon".to_string(),
+                                egui::Color32::from_rgb(190, 160, 255),
+                                "TX Watchdog is disabled in WSPR mode for continuous beaconing",
+                            )
+                        } else {
+                            match st.watchdog_remaining_secs() {
+                                None => (
+                                    "WD:Off".to_string(),
+                                    egui::Color32::from_rgb(135, 145, 160),
+                                    "TX Watchdog disabled in Settings",
+                                ),
+                                Some(rem) if rem < 60 && st.tx_enabled => (
+                                    format!("WD:{rem}s"),
+                                    egui::Color32::from_rgb(255, 185, 65),
+                                    "TX Watchdog timer (click to reset)",
+                                ),
+                                Some(rem) => (
+                                    format!("WD:{}m", (rem + 59) / 60),
+                                    egui::Color32::from_rgb(195, 210, 230),
+                                    "TX Watchdog timer (click to reset)",
+                                ),
+                            }
                         };
                         if ui
                             .add(
                                 egui::Button::new(egui::RichText::new(wd_txt).monospace().color(wd_col))
                                     .fill(egui::Color32::from_rgb(34, 42, 56)),
                             )
-                            .on_hover_text("TX Watchdog timer (click to reset)")
+                            .on_hover_text(wd_tip)
                             .clicked()
                         {
                             st.reset_watchdog();
@@ -1356,6 +1378,14 @@ impl Rad950Gui {
                                 .color(egui::Color32::from_rgb(180, 215, 250)),
                         );
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui
+                                .small_button("Clear")
+                                .on_hover_text("Clear Band Activity pane")
+                                .clicked()
+                            {
+                                st.clear_heard();
+                            }
+                            ui.add_space(6.0);
                             for (lbl, col) in [
                                 ("Dupe", egui::Color32::from_rgb(132, 145, 165)),
                                 ("New", egui::Color32::from_rgb(110, 230, 145)),
@@ -1372,6 +1402,7 @@ impl Rad950Gui {
                         .id_salt("heard_scroll")
                         .max_height(pane_h)
                         .auto_shrink([false, false])
+                        .stick_to_bottom(true)
                         .show(ui, |ui| {
                             let mut pounce_req = None;
                             for (idx, h) in st.heard.iter().enumerate() {
@@ -1426,12 +1457,17 @@ impl Rad950Gui {
                                         "{}  {:+3} dB  {:4} Hz  {}",
                                         h.utc_hms, h.snr_db, h.audio_hz, h.message
                                     );
+                                    let hover_tip = if st.digital_mode == DigitalMode::Wspr {
+                                        "WSPR propagation spot (receive-only)"
+                                    } else {
+                                        "Click to Answer / Pounce"
+                                    };
                                     if ui
                                         .selectable_label(
                                             false,
                                             egui::RichText::new(line).monospace().size(13.5).color(text_col),
                                         )
-                                        .on_hover_text("Click to Answer / Pounce")
+                                        .on_hover_text(hover_tip)
                                         .clicked()
                                     {
                                         pounce_req = Some(idx);
@@ -1439,16 +1475,18 @@ impl Rad950Gui {
                                 });
                             }
                             if let Some(idx) = pounce_req {
-                                let h = st.heard[idx].clone();
-                                if st.digital_mode == DigitalMode::Ft8 {
-                                    st.ft8.pounce(&h.call, &h.grid, h.snr_db, (h.slot & 1) as u8);
-                                    st.tx_enabled = true;
-                                    st.reset_watchdog();
-                                    st.push_event(format!("FT8 Calling -> {}", h.call));
-                                } else if st.engine.pounce_peer(h.raw_call, h.grid, h.snr_db, h.slot, h.is_rx0_to_me) {
-                                    st.tx_enabled = true;
-                                    st.reset_watchdog();
-                                    st.push_event(format!("Pounce queued -> {}", h.call));
+                                if st.digital_mode != DigitalMode::Wspr {
+                                    let h = st.heard[idx].clone();
+                                    if st.digital_mode == DigitalMode::Ft8 {
+                                        st.ft8.pounce(&h.call, &h.grid, h.snr_db, (h.slot & 1) as u8);
+                                        st.tx_enabled = true;
+                                        st.reset_watchdog();
+                                        st.push_event(format!("FT8 Calling -> {}", h.call));
+                                    } else if st.engine.pounce_peer(h.raw_call, h.grid, h.snr_db, h.slot, h.is_rx0_to_me) {
+                                        st.tx_enabled = true;
+                                        st.reset_watchdog();
+                                        st.push_event(format!("Pounce queued -> {}", h.call));
+                                    }
                                 }
                             }
                         });
@@ -1457,12 +1495,23 @@ impl Rad950Gui {
             egui::Frame::group(cols[1].style())
                 .inner_margin(egui::Margin::same(8))
                 .show(&mut cols[1], |ui| {
-                    ui.label(
-                        egui::RichText::new("My Activity & QSOs")
-                            .strong()
-                            .size(14.5)
-                            .color(egui::Color32::from_rgb(180, 215, 250)),
-                    );
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            egui::RichText::new("My Activity & QSOs")
+                                .strong()
+                                .size(14.5)
+                                .color(egui::Color32::from_rgb(180, 215, 250)),
+                        );
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui
+                                .small_button("Clear")
+                                .on_hover_text("Clear My Activity & QSOs pane")
+                                .clicked()
+                            {
+                                st.clear_events();
+                            }
+                        });
+                    });
                     ui.separator();
                     egui::ScrollArea::vertical()
                         .id_salt("events_scroll")

@@ -148,6 +148,9 @@ impl HackrfBackend {
         if !live_chunk.is_empty() {
             on_chunk(&live_chunk);
         }
+        if !running.load(Ordering::Relaxed) {
+            let _ = child.kill();
+        }
         let _ = child.wait();
 
         let peak = pcm_f.iter().fold(0.0f32, |m, &x| m.max(x.abs()));
@@ -222,6 +225,124 @@ impl HackrfBackend {
             }
         }
         drop(stdin);
+        if !running.load(Ordering::Relaxed) {
+            let _ = child.kill();
+        }
+        let _ = child.wait();
+        Ok(())
+    }
+
+    /// Transmit one FT8 12.64 s 8-GFSK burst directly over HackRF IQ (`2.4 MSPS`).
+    pub fn transmit_ft8(
+        &self,
+        tones: &[u8; crate::ft8::N_SYMBOLS],
+        audio_hz: u16,
+        running: &AtomicBool,
+    ) -> Result<(), String> {
+        if self.cfg.dry_tx {
+            let deadline = Instant::now() + Duration::from_millis(12_640);
+            while running.load(Ordering::Relaxed) && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            return Ok(());
+        }
+        self.transmit_iq_stream(
+            12.640,
+            running,
+            |sample_idx| {
+                let j = ((sample_idx as f64 * 500.0) / (FS_RF as f64)).floor() as usize;
+                let t_q16 = crate::ft8::gfsk_tone_q16(tones, j.min(crate::ft8::N_SYMBOLS * 80 - 1)) as f64 / 65536.0;
+                IF_OFFSET_HZ as f64 + audio_hz as f64 + t_q16 * 6.25
+            },
+        )
+    }
+
+    /// Transmit one WSPR-2 110.592 s 4-FSK burst directly over HackRF IQ (`2.4 MSPS`).
+    pub fn transmit_wspr(
+        &self,
+        tones: &[u8; crate::wspr::N_SYMBOLS],
+        audio_hz: u16,
+        running: &AtomicBool,
+    ) -> Result<(), String> {
+        if self.cfg.dry_tx {
+            let deadline = Instant::now() + Duration::from_millis(110_600);
+            while running.load(Ordering::Relaxed) && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            return Ok(());
+        }
+        let sym_sec = 8192.0 / 12_000.0;
+        let df = 12_000.0 / 8192.0;
+        let total_sec = crate::wspr::N_SYMBOLS as f64 * sym_sec;
+        self.transmit_iq_stream(
+            total_sec,
+            running,
+            |sample_idx| {
+                let sym = (((sample_idx as f64) / (FS_RF as f64)) / sym_sec).floor() as usize;
+                let tone = tones[sym.min(crate::wspr::N_SYMBOLS - 1)] as f64;
+                IF_OFFSET_HZ as f64 + audio_hz as f64 + tone * df
+            },
+        )
+    }
+
+    fn transmit_iq_stream(
+        &self,
+        duration_sec: f64,
+        running: &AtomicBool,
+        mut freq_at: impl FnMut(usize) -> f64,
+    ) -> Result<(), String> {
+        let mut cmd = Command::new("hackrf_transfer");
+        if let Some(ref ser) = self.cfg.serial {
+            if !ser.trim().is_empty() {
+                cmd.args(["-d", ser.trim()]);
+            }
+        }
+        cmd.args([
+            "-t", "-",
+            "-f", &self.lo_hz().to_string(),
+            "-s", &FS_RF.to_string(),
+            "-x", &self.cfg.tx_vga_db.to_string(),
+            "-a", "0",
+        ]);
+        cmd.stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::null());
+        let mut child = cmd
+            .spawn()
+            .map_err(|e| format!("failed to launch hackrf_transfer TX: {e}"))?;
+        let mut stdin = child.stdin.take().ok_or("no hackrf stdin")?;
+
+        let total = (FS_RF as f64 * duration_sec).round() as usize;
+        let nramp = ((FS_RF as f64 * 0.010).round() as usize).max(1);
+        let chunk_samps = (FS_RF as usize) / 25; // 40 ms chunks -> responsive abort
+        let mut buf = vec![0u8; chunk_samps * 2];
+        let mut phase = 0.0f64;
+        let mut idx = 0usize;
+
+        while idx < total && running.load(Ordering::Relaxed) {
+            let n = chunk_samps.min(total - idx);
+            for k in 0..n {
+                let si = idx + k;
+                let f_inst = freq_at(si);
+                let env = if si < nramp {
+                    0.5 * (1.0 - (PI * si as f64 / nramp as f64).cos())
+                } else if si >= total - nramp {
+                    0.5 * (1.0 + (PI * (si - (total - nramp)) as f64 / nramp as f64).cos())
+                } else {
+                    1.0
+                };
+                phase = (phase + TAU * f_inst / (FS_RF as f64)) % TAU;
+                let (s, c) = phase.sin_cos();
+                buf[k * 2] = (c * env * 100.0).round() as i8 as u8;
+                buf[k * 2 + 1] = (s * env * 100.0).round() as i8 as u8;
+            }
+            if stdin.write_all(&buf[..n * 2]).is_err() {
+                break;
+            }
+            idx += n;
+        }
+        drop(stdin);
+        if !running.load(Ordering::Relaxed) {
+            let _ = child.kill();
+        }
         let _ = child.wait();
         Ok(())
     }

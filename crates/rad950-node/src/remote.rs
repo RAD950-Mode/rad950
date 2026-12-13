@@ -451,7 +451,7 @@ fn handle_remote_command(
         }
         "set_ft8_tx_hz" => {
             if let Some(hz) = msg.get("hz").and_then(|v| v.as_u64()) {
-                st.ft8.tx_audio_hz = (hz as u16).clamp(350, 1850);
+                st.ft8.tx_audio_hz = (hz as u16).clamp(250, 2550);
                 (true, None)
             } else {
                 (false, Some("Missing hz".to_string()))
@@ -506,7 +506,7 @@ fn handle_remote_command(
             if let Some(dbm) = msg.get("dbm").and_then(|v| v.as_u64()) {
                 let d = (dbm as u8).min(60);
                 st.wspr.tx_dbm = d;
-                st.push_event(format!("Web Remote: WSPR Power -> {d} dBm"));
+                st.push_event(format!("Web Remote: WSPR Reported dBm -> {d} dBm (set RF power on rig)"));
                 (true, None)
             } else {
                 (false, Some("Missing dbm".to_string()))
@@ -521,7 +521,11 @@ fn handle_remote_command(
             }
         }
         "clear_heard" => {
-            st.heard.clear();
+            st.clear_heard();
+            (true, None)
+        }
+        "clear_events" => {
+            st.clear_events();
             (true, None)
         }
         "set_tx_enabled" => {
@@ -622,6 +626,9 @@ fn handle_remote_command(
         "answer" => {
             if let Err(e) = require_tx(st.web_remote_allow_tx) {
                 return (false, Some(e));
+            }
+            if st.digital_mode == DigitalMode::Wspr {
+                return (false, Some("WSPR spots are receive-only".to_string()));
             }
             let idx = msg.get("idx").and_then(|v| v.as_u64()).map(|n| n as usize);
             let target = idx.and_then(|i| st.heard.get(i).cloned());
