@@ -58,7 +58,7 @@ Because RAD-950 uses synchronized 10-second UTC slots with a nominal **+400 ms**
 ## 3. Setting Up & Using RAD-950 on the Radtel RT-950 Pro
 
 ### 3.1 Flashing Ferrite Firmware (Web Console — No CLI Required)
-1. Use a Chromium-based browser (Chrome, Edge, Brave) and a standard **Kenwood K1 / CH340 USB programming cable** plugged into the RT-950 Pro.
+1. Use a Chromium-based browser (Chrome, Edge, Brave) and the dedicated **RT-950 Pro multi-pin pogo-pin / CH340 USB programming cable** (thumb-screw Motorola MotoTRBO-style side connector; not a 2-pin K1 plug) plugged into the RT-950 Pro.
 2. Go to **`https://rad950.org/on-the-air/get-on-the-air?tab=handheld`** (or the **Firmware / Web Console** tab).
 3. **First time only — Take a full 4 MB SPI Flash Backup:** The Web Console guides you to flash `ferrite-reader.btf`, dump your radio's unique factory calibration + stock firmware backup (`.fbin`), and save it safely. **Never lose this backup** — it holds your radio's per-unit TX PA calibration and lets you return to stock at any time.
 4. Flash the latest **`ferrite-tx.ffw`** directly from the Web Console (served from `https://rad950.org/api/firmware/latest`, which tracks the latest `RAD950-Mode/rad950` GitHub Release).
@@ -87,7 +87,7 @@ Every SI4732 HF receiver chip has a small crystal tolerance on 10m–17m (common
 - Because the RT-950 Pro's internal HF path covers 18–64 MHz, **17m (2f = −14 dBc)**, **15m (2f = −28 dBc)**, and **12m (2f = −29 dBc)** require an inexpensive inline **30 MHz QRP Low-Pass Filter** for Part 97 (`≤ −43 dBc`) harmonic compliance; **10m** measures **−42.4 dBc** bare.
 
 ### 3.5 Bonus Mode: RTCW ("Radtel CW")
-Ferrite also includes **RTCW** (`MENU 0 3 8` — Tools → RTCW) for standard HF CW on 17m/15m/12m/10m with a built-in iambic keyer (using `PF1`/`PF2` side buttons or a passive K1 jack paddle), `DAC2`-shaped semi-break-in TX, sidetone, and Goertzel CW decoder.
+Ferrite also includes **RTCW** (`MENU 0 3 8` — Tools → RTCW) for standard HF CW on 17m/15m/12m/10m with a built-in iambic keyer (using `PF1`/`PF2` side buttons or a passive side pogo-pin accessory port paddle), `DAC2`-shaped semi-break-in TX, sidetone, and Goertzel CW decoder.
 
 ---
 
